@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -207,11 +209,68 @@ export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedTool
   return results;
 }
 
+function toImageBase64(data: unknown): string | null {
+  if (data instanceof Uint8Array) {
+    return Buffer.from(data).toString("base64");
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (!trimmed) return null;
+    const dataUrlMatch = /^data:[^;]+;base64,(.+)$/s.exec(trimmed);
+    if (dataUrlMatch?.[1]) return dataUrlMatch[1];
+    if (trimmed.startsWith("file://")) {
+      try {
+        return readFileSync(fileURLToPath(trimmed)).toString("base64");
+      } catch {
+        return null;
+      }
+    }
+    return trimmed;
+  }
+  if (data instanceof URL) {
+    if (data.protocol === "data:") {
+      const idx = data.href.indexOf(",");
+      return idx >= 0 ? data.href.slice(idx + 1) : null;
+    }
+    if (data.protocol === "file:") {
+      try {
+        return readFileSync(fileURLToPath(data)).toString("base64");
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function extractUserParts(
+  content: ReadonlyArray<{ type: string; text?: string; data?: unknown; mediaType?: string }>,
+): { text: string; images: AcpPromptContent[] } {
+  const texts: string[] = [];
+  const images: AcpPromptContent[] = [];
+  for (const part of content) {
+    if (part.type === "text" && typeof part.text === "string" && part.text) {
+      texts.push(part.text);
+    } else if (
+      part.type === "file" &&
+      typeof part.mediaType === "string" &&
+      part.mediaType.startsWith("image/")
+    ) {
+      const b64 = toImageBase64(part.data);
+      if (b64) {
+        images.push({ type: "image", data: b64, mimeType: part.mediaType });
+      }
+    }
+  }
+  return { text: texts.join("\n"), images };
+}
+
 export function formatPromptToAcpContent(
   prompt: LanguageModelV3Prompt,
   opts: { initialContext?: string; reminder?: string; lastTurnOnly?: boolean } = {},
 ): AcpPromptContent[] {
   const blocks: string[] = [];
+  const images: AcpPromptContent[] = [];
 
   if (opts.lastTurnOnly) {
     if (opts.reminder?.trim()) {
@@ -221,11 +280,9 @@ export function formatPromptToAcpContent(
       const msg = prompt[i];
       if (!msg) continue;
       if (msg.role === "user") {
-        const text = msg.content
-          .filter((p) => p.type === "text")
-          .map((p) => p.text)
-          .join("\n");
-        if (text) blocks.push(text);
+        const extracted = extractUserParts(msg.content);
+        if (extracted.text) blocks.push(extracted.text);
+        images.push(...extracted.images);
         break;
       }
     }
@@ -239,11 +296,9 @@ export function formatPromptToAcpContent(
         // Avoid duplicating system instructions already injected via sanitized initialContext.
         if (!hasInitialContext && msg.content.trim()) blocks.push(msg.content.trim());
       } else if (msg.role === "user") {
-        const text = msg.content
-          .filter((p) => p.type === "text")
-          .map((p) => p.text)
-          .join("\n");
-        if (text) blocks.push(text);
+        const extracted = extractUserParts(msg.content);
+        if (extracted.text) blocks.push(extracted.text);
+        images.push(...extracted.images);
       } else if (msg.role === "assistant") {
         const text = msg.content
           .filter((p) => p.type === "text")
@@ -258,7 +313,12 @@ export function formatPromptToAcpContent(
   }
 
   const combined = blocks.join("\n\n").trim();
-  return [{ type: "text", text: combined }];
+  const result: AcpPromptContent[] = [];
+  if (combined || images.length === 0) {
+    result.push({ type: "text", text: combined });
+  }
+  result.push(...images);
+  return result;
 }
 
 function extractChunkText(update: AcpSessionUpdatePayload): string {

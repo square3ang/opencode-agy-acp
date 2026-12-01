@@ -406,6 +406,31 @@ function formatMcpToolResult(result: PendingToolResult): {
       isError: Boolean(isError),
     };
   }
+  if (Array.isArray(output)) {
+    const content: Array<Record<string, unknown>> = [];
+    for (const part of output) {
+      if (!isRecord(part)) continue;
+      if (part.type === "text" && typeof part.text === "string") {
+        content.push({ type: "text", text: part.text });
+      } else if (
+        (part.type === "media" || part.type === "image-data" || part.type === "file-data") &&
+        typeof part.data === "string" &&
+        typeof part.mediaType === "string" &&
+        part.mediaType.startsWith("image/")
+      ) {
+        content.push({ type: "image", data: part.data, mimeType: part.mediaType });
+      } else if (part.type === "image" && typeof part.data === "string") {
+        content.push({
+          type: "image",
+          data: part.data,
+          mimeType: typeof part.mimeType === "string" ? part.mimeType : "image/png",
+        });
+      }
+    }
+    if (content.length > 0) {
+      return { content, isError: Boolean(isError) };
+    }
+  }
   if (isRecord(output) && Array.isArray(output.content)) {
     return {
       content: output.content as Array<Record<string, unknown>>,

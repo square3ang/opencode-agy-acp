@@ -308,6 +308,12 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           return {
             ...base,
             name: m.name,
+            capabilities: {
+              ...base.capabilities,
+              tools: true,
+              input: ["text", "image"],
+              output: ["text"],
+            },
             limit: { context: m.context, output: m.output },
             compatibility: { supportsEffortUpdates: true },
             variants: m.efforts.map((effort) => ({ id: effort as Model.VariantID })),
