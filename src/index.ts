@@ -540,6 +540,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const conn = await processManager.acquire({ cwd, agent });
           const syncMessages = toSyncMessages(callOptions.prompt);
           const prevSync = syncStore.get(ocSessionId);
+          const lastPromptMsg = callOptions.prompt[callOptions.prompt.length - 1];
+          const isToolResultTurn = lastPromptMsg?.role === "tool";
           const classified = classifySync(prevSync, syncMessages, { agent });
 
           let agySessionId: string;
@@ -547,7 +549,11 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           let initialContext: string | undefined;
           let reminder: string | undefined;
 
-          if (
+          // Never fork/replace an active ACP session mid-turn while resuming a suspended tool call.
+          if (isToolResultTurn && prevSync && loadedAgySessions.has(prevSync.agySessionId)) {
+            agySessionId = prevSync.agySessionId;
+            continueSession = true;
+          } else if (
             prevSync &&
             (classified.decision === "continue" || classified.decision === "catch-up")
           ) {
@@ -594,14 +600,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             }
           }
 
-          const prevApplied = appliedModelConfig.get(agySessionId);
-          if (!prevApplied || prevApplied.model !== modelId) {
-            await conn.sessionSetConfigOption(agySessionId, "model", modelId);
+          if (!isToolResultTurn) {
+            const prevApplied = appliedModelConfig.get(agySessionId);
+            if (!prevApplied || prevApplied.model !== modelId) {
+              await conn.sessionSetConfigOption(agySessionId, "model", modelId);
+            }
+            if (effort && (!prevApplied || prevApplied.model !== modelId || prevApplied.effort !== effort)) {
+              await conn.sessionSetConfigOption(agySessionId, "thought_level", effort);
+            }
+            appliedModelConfig.set(agySessionId, { model: modelId, effort });
           }
-          if (effort && (!prevApplied || prevApplied.model !== modelId || prevApplied.effort !== effort)) {
-            await conn.sessionSetConfigOption(agySessionId, "thought_level", effort);
-          }
-          appliedModelConfig.set(agySessionId, { model: modelId, effort });
 
           agyToOpencodeSession.set(agySessionId, ocSessionId);
           syncStore.set({

@@ -78,6 +78,20 @@ export class DefaultPendingToolStore implements PendingToolStore {
   before(call: Omit<PendingToolCall, "createdAt">): PendingToolCall {
     const existing = this.byId.get(call.toolCallId);
     if (existing) {
+      // Backfill stepIdx when ACP tool_call registered first and PreToolUse arrives with stepIdx.
+      if (
+        call.stepIdx !== undefined &&
+        existing.call.stepIdx === undefined
+      ) {
+        const convId = call.conversationId ?? existing.call.conversationId;
+        existing.call.stepIdx = call.stepIdx;
+        if (convId !== undefined) {
+          existing.call.conversationId = convId;
+          const backfilledKey = makeStepKey(convId, call.stepIdx);
+          existing.stepKey = backfilledKey;
+          this.byStep.set(backfilledKey, existing.call.toolCallId);
+        }
+      }
       return existing.call;
     }
 
