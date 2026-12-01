@@ -348,6 +348,21 @@ export class DefaultPendingToolStore implements PendingToolStore {
       if (queue && queue.length === 0) {
         this.byFallback.delete(fallbackKey);
       }
+
+      // Final fallback: agy executes MCP tools sequentially per conversation, so if args
+      // normalization differed slightly between ACP tool_call and HTTP MCP tools/call,
+      // match the oldest unclaimed entry for the same (conversationId, toolName).
+      for (const entry of this.byId.values()) {
+        if (
+          !entry.claimed &&
+          entry.call.toolName === key.toolName &&
+          (key.conversationId === undefined ||
+            entry.call.conversationId === undefined ||
+            entry.call.conversationId === key.conversationId)
+        ) {
+          return entry;
+        }
+      }
     }
 
     return undefined;
