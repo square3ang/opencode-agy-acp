@@ -19,6 +19,11 @@ import {
   installHooksPlugin,
   resolveHookClientPath,
 } from "../src/hooks/index.js";
+import {
+  extractReadFilePath,
+  isInternalMcpSchemaPath,
+  isNativeReadFileAllowed,
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -613,5 +618,58 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     expect(pluginHooks?.PreToolUse).toBeDefined();
     expect(pluginHooks?.PostToolUse).toBeDefined();
     expect(pluginHooks?.PostInvocation).toBeDefined();
+  });
+
+  test("media-only native read_file policy allows media + internal MCP schemas and denies code/text", () => {
+    const geminiHome = "/tmp/isolated-agy";
+
+    expect(extractReadFilePath({ Path: "/work/clip.mp4" })).toBe("/work/clip.mp4");
+    expect(extractReadFilePath({ AbsolutePath: "/work/song.mp3" })).toBe("/work/song.mp3");
+    expect(extractReadFilePath({ file_path: "/work/doc.pdf" })).toBe("/work/doc.pdf");
+    expect(extractReadFilePath({})).toBeUndefined();
+
+    // Media files allowed (case-insensitive)
+    for (const p of [
+      "/work/video.mp4",
+      "/work/VIDEO.MOV",
+      "/work/audio.wav",
+      "/work/voice.m4a",
+      "/work/spec.pdf",
+      "/work/shot.png",
+      "/work/photo.WEBP",
+    ]) {
+      expect(isNativeReadFileAllowed(p, geminiHome)).toBe(true);
+      expect(isInternalMcpSchemaPath(p, geminiHome)).toBe(false);
+    }
+
+    // Internal opencode-tools MCP schema files allowed (no traversal escape)
+    const schemaFile = join(geminiHome, "antigravity-cli", "mcp", "opencode-tools", "shell.json");
+    expect(isInternalMcpSchemaPath(schemaFile, geminiHome)).toBe(true);
+    expect(isNativeReadFileAllowed(schemaFile, geminiHome)).toBe(true);
+
+    const traversal = join(
+      geminiHome,
+      "antigravity-cli",
+      "mcp",
+      "opencode-tools",
+      "..",
+      "..",
+      "..",
+      "secret.json",
+    );
+    expect(isInternalMcpSchemaPath(traversal, geminiHome)).toBe(false);
+    expect(isNativeReadFileAllowed(traversal, geminiHome)).toBe(false);
+
+    // Text, code, config, SVG, and directories denied
+    for (const p of [
+      "/work/src/index.ts",
+      "/work/package.json",
+      "/work/README.md",
+      "/work/icon.svg",
+      "/work/.env",
+      "/work/src",
+    ]) {
+      expect(isNativeReadFileAllowed(p, geminiHome)).toBe(false);
+    }
   });
 });

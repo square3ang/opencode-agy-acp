@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, isAbsolute, join, resolve, sep } from "node:path";
 import { Model, Plugin, Provider } from "@opencode/plugin";
 import type { LanguageModelV3, LanguageModelV3CallOptions } from "@ai-sdk/provider";
 import type {
@@ -44,16 +44,49 @@ export const PLUGIN_ID = "agy-acp-provider";
 const DEFAULT_MODELS: ReadonlyArray<{
   id: string;
   name: string;
+  family: string;
   context: number;
   output: number;
   efforts: ReadonlyArray<"low" | "medium" | "high" | "xhigh">;
 }> = [
-  { id: "gemini-4-neon", name: "Gemini 4 Neon", context: 1_000_000, output: 65_536, efforts: ["low", "medium", "high", "xhigh"] },
-  { id: "gemini-4-carbon", name: "Gemini 4 Carbon", context: 1_000_000, output: 65_536, efforts: ["low", "medium", "high"] },
-  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", context: 1_000_000, output: 65_536, efforts: ["low", "medium", "high", "xhigh"] },
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 200_000, output: 64_000, efforts: ["low", "medium", "high"] },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 200_000, output: 64_000, efforts: ["low", "medium", "high"] },
+  { id: "gemini-4-neon", name: "Gemini 4 Neon", family: "gemini", context: 1_048_576, output: 65_536, efforts: ["low", "medium", "high", "xhigh"] },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon", family: "gemini", context: 1_048_576, output: 65_536, efforts: ["low", "medium", "high"] },
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", family: "gemini", context: 1_048_576, output: 65_536, efforts: ["low", "medium", "high", "xhigh"] },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", family: "claude-opus", context: 200_000, output: 64_000, efforts: ["low", "medium", "high"] },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", family: "claude-sonnet", context: 200_000, output: 64_000, efforts: ["low", "medium", "high"] },
 ];
+
+const NATIVE_READ_FILE_MEDIA_EXTS = new Set([
+  // Video
+  ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".3gp", ".flv", ".wmv",
+  // Audio
+  ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus", ".aiff",
+  // Document & raster images (SVG stays on OpenCode `read` as text)
+  ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif",
+]);
+
+export function extractReadFilePath(args?: Record<string, unknown>): string | undefined {
+  if (!args) return undefined;
+  for (const key of ["Path", "AbsolutePath", "path", "filePath", "file_path"] as const) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+export function isInternalMcpSchemaPath(filePath: string, geminiHome: string): boolean {
+  if (!isAbsolute(filePath)) return false;
+  const schemaRoot = resolve(geminiHome, "antigravity-cli", "mcp", MCP_SERVER_NAME) + sep;
+  return resolve(filePath).startsWith(schemaRoot);
+}
+
+export function isNativeReadFileAllowed(filePath: string, geminiHome: string): boolean {
+  if (!filePath.trim()) return false;
+  if (isInternalMcpSchemaPath(filePath, geminiHome)) return true;
+  return NATIVE_READ_FILE_MEDIA_EXTS.has(extname(filePath).toLowerCase());
+}
 
 export function resolveConfig(options?: Record<string, unknown>): AgyProviderConfig {
   const opts = options ?? {};
@@ -160,7 +193,16 @@ function resolveSocketPath(geminiHome: string): string {
 
 function extractResourceList(args?: Record<string, unknown>): string[] {
   if (!args) return [];
-  const candidates = [args.path, args.file_path, args.filePath, args.command, args.cwd, args.url];
+  const candidates = [
+    args.Path,
+    args.AbsolutePath,
+    args.path,
+    args.file_path,
+    args.filePath,
+    args.command,
+    args.cwd,
+    args.url,
+  ];
   return candidates.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
@@ -191,46 +233,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
     await mcpServer.start();
 
-    const hookToken = randomBytes(24).toString("hex");
-    const socketPath = resolveSocketPath(config.geminiHome);
-    const hookServer = new HookServer({
-      socketPath,
-      token: hookToken,
-      pending,
-      debug: config.debug,
-    });
-    await hookServer.start();
-
-    const syncStore = createSyncStore(join(config.geminiHome, "opencode-sync-state.json"));
-
     const sessionStates = new Map<string, SessionRuntimeState>();
     const agyToOpencodeSession = new Map<string, string>();
-    const writtenAgentPrompts = new Map<string, string>();
-    // Scope loaded sessions and applied model configs to each AcpConnection instance so
-    // an idle reap or crash+respawn never skips session/load or model config on the new process.
-    const loadedAgySessionsByConn = new WeakMap<AcpConnection, Set<string>>();
-    const appliedModelConfigByConn = new WeakMap<
-      AcpConnection,
-      Map<string, { model: string; effort?: string }>
-    >();
-    const getLoadedSessions = (conn: AcpConnection): Set<string> => {
-      let set = loadedAgySessionsByConn.get(conn);
-      if (!set) {
-        set = new Set<string>();
-        loadedAgySessionsByConn.set(conn, set);
-      }
-      return set;
-    };
-    const getAppliedConfigs = (
-      conn: AcpConnection,
-    ): Map<string, { model: string; effort?: string }> => {
-      let map = appliedModelConfigByConn.get(conn);
-      if (!map) {
-        map = new Map<string, { model: string; effort?: string }>();
-        appliedModelConfigByConn.set(conn, map);
-      }
-      return map;
-    };
     let lastActiveSessionId: string | undefined;
     let lastActiveAgent: string | undefined;
 
@@ -259,6 +263,75 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           reason: err instanceof Error ? err.message : String(err),
         };
       }
+    };
+
+    const hookToken = randomBytes(24).toString("hex");
+    const socketPath = resolveSocketPath(config.geminiHome);
+    const hookServer = new HookServer({
+      socketPath,
+      token: hookToken,
+      pending,
+      debug: config.debug,
+      handlers: {
+        onPreToolUse: async (input) => {
+          const toolName = input.toolCall.name;
+          if (toolName === "read_file" || toolName === "view_file") {
+            const targetPath = extractReadFilePath(input.toolCall.arguments);
+            if (!targetPath || !isNativeReadFileAllowed(targetPath, config.geminiHome)) {
+              return {
+                decision: "deny",
+                reason:
+                  "read_file is restricted to media files (video, audio, PDF, images). Use the OpenCode `read` tool for text, code, and directory files.",
+              };
+            }
+            if (isInternalMcpSchemaPath(targetPath, config.geminiHome)) {
+              return { decision: "allow" };
+            }
+            const perm = await checkPermission(input.conversationId, "read", { path: targetPath });
+            return perm.allowed
+              ? { decision: "allow" }
+              : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+          }
+          const perm = await checkPermission(
+            input.conversationId,
+            toolName || "tool",
+            input.toolCall.arguments,
+          );
+          return perm.allowed
+            ? { decision: "allow" }
+            : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+        },
+      },
+    });
+    await hookServer.start();
+
+    const syncStore = createSyncStore(join(config.geminiHome, "opencode-sync-state.json"));
+
+    const writtenAgentPrompts = new Map<string, string>();
+    // Scope loaded sessions and applied model configs to each AcpConnection instance so
+    // an idle reap or crash+respawn never skips session/load or model config on the new process.
+    const loadedAgySessionsByConn = new WeakMap<AcpConnection, Set<string>>();
+    const appliedModelConfigByConn = new WeakMap<
+      AcpConnection,
+      Map<string, { model: string; effort?: string }>
+    >();
+    const getLoadedSessions = (conn: AcpConnection): Set<string> => {
+      let set = loadedAgySessionsByConn.get(conn);
+      if (!set) {
+        set = new Set<string>();
+        loadedAgySessionsByConn.set(conn, set);
+      }
+      return set;
+    };
+    const getAppliedConfigs = (
+      conn: AcpConnection,
+    ): Map<string, { model: string; effort?: string }> => {
+      let map = appliedModelConfigByConn.get(conn);
+      if (!map) {
+        map = new Map<string, { model: string; effort?: string }>();
+        appliedModelConfigByConn.set(conn, map);
+      }
+      return map;
     };
 
     const handleAcpPermissionRequest = async (
@@ -325,11 +398,13 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           return {
             ...base,
             name: m.name,
+            family: m.family as Model.Family,
             capabilities: {
               ...base.capabilities,
               tools: true,
               input: ["text", "image"],
               output: ["text"],
+              temperature: false,
             },
             limit: { context: m.context, output: m.output },
             compatibility: { supportsEffortUpdates: true },
@@ -473,7 +548,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 name: agent,
                 description: `OpenCode agent ${agent}`,
                 prompt: promptBody,
-                tools: [],
+                tools: ["read_file"],
               };
               writeAgentFile(config.geminiHome, agentSpec);
               writtenAgentPrompts.set(agent, promptBody);

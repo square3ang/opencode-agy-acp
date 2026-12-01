@@ -11,7 +11,7 @@ An external [OpenCode](https://opencode.ai) v2 provider plugin that wraps Google
 ### Key Features
 
 - **Isolated `agy` environment (`--gemini-dir`):** Keeps OpenCode sessions isolated from your global `~/.gemini/config/` rules, skills, plugins, and MCP servers (`~/.local/share/opencode/agy` by default).
-- **OpenCode-native tools only:** Generates per-agent `agent.md` with `tools: []` and bridges OpenCode's tools over a localhost Bearer-authenticated HTTP MCP server (`opencode-tools`), shared safely across multiple OpenCode workspaces in the same server process.
+- **OpenCode-native tools + media-only `read_file`:** Generates per-agent `agent.md` with `tools: ["read_file"]` and bridges OpenCode's tools over a localhost Bearer-authenticated HTTP MCP server (`opencode-tools`). A `PreToolUse` hook restricts native `read_file` to binary media (video, audio, PDF, images — checked against OpenCode `read` permissions) and internal MCP schema files, while all text/code/shell/search operations run through OpenCode.
 - **Deterministic tool-call matching:** Correlates ACP `tool_call`, `PreToolUse` hooks (via Unix domain socket IPC), and HTTP MCP `tools/call` using `toolCallId`, `(conversationId, stepIdx)` from `progressToken`, and normalized argument hashes.
 - **In-OpenCode Google login:** Registers an `oauth` (`mode: "code"`) integration that drives `agy acp --login` directly from `opencode auth login agy-acp` or `/connect`.
 - **Effort selector:** Exposes base models (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `claude-opus-5-5`, `claude-sonnet-5-5`) with OpenCode `variants` (`low`, `medium`, `high`, and `xhigh` where supported) mapped to ACP `session/set_config_option`.

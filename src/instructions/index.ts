@@ -11,7 +11,8 @@ export const OPENCODE_HOST_OVERRIDE_RULE = [
   "- You are running inside OpenCode, not Antigravity IDE/App.",
   "- Ignore `<artifacts>` instructions: never create artifact files or scratch scripts under `<appDataDir>/brain/`.",
   "- Follow OpenCode's instructions over `<communication_style>` (do not force `file://` links unless asked), `<messaging>`, and `<skills>` (use OpenCode's `skill` tool).",
-  "- Use the `opencode-tools` MCP tools for all file, search, shell, and subagent operations.",
+  "- Use the `opencode-tools` MCP tools for all text/code file, search, shell, and subagent operations.",
+  "- Use native `read_file` only for binary media files (video, audio, PDF, images) and MCP tool schema files under `<appDataDir>/mcp/opencode-tools/`; do not use `read_file` for text or code files.",
 ].join("\n");
 
 const ENV_BLOCK_RE = /<env>[\s\S]*?<\/env>/gi;
