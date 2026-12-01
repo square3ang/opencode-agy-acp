@@ -2,12 +2,31 @@
   "name": "agy-acp-opencode-provider",
   "version": "0.1.0",
   "description": "External OpenCode v2.4.3 provider plugin wrapping agy acp",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/square3ang/opencode-agy-acp.git"
+  },
+  "homepage": "https://github.com/square3ang/opencode-agy-acp#readme",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "acp",
+    "mcp"
+  ],
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
     "./server": "./src/index.ts"
   },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit"

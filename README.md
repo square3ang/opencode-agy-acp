@@ -25,7 +25,30 @@ An external [OpenCode](https://opencode.ai) v2 provider plugin that wraps Google
 
 ## Installation
 
-Clone the repository and install dependencies:
+### Via OpenCode CLI (npm)
+
+```bash
+opencode plugin add agy-acp-opencode-provider
+opencode service restart
+```
+
+Or add it directly to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "plugins": [
+    "agy-acp-opencode-provider"
+  ]
+}
+```
+
+### From GitHub / Local Checkout
+
+```bash
+opencode plugin add github:square3ang/opencode-agy-acp
+```
+
+Or clone locally:
 
 ```bash
 git clone https://github.com/square3ang/opencode-agy-acp.git
@@ -33,7 +56,7 @@ cd opencode-agy-acp
 bun install
 ```
 
-Register the plugin in `~/.config/opencode/opencode.json`:
+Register the local path in `~/.config/opencode/opencode.json`:
 
 ```json
 {
