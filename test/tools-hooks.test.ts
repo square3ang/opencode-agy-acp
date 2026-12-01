@@ -9,7 +9,9 @@ import {
   McpToolServer,
   createPendingToolStore,
   hashArgs,
+  installMcpConfig,
   parseStepIdxFromProgressToken,
+  resolveMcpProxyPath,
 } from "../src/tools/index.js";
 import {
   HOOK_PLUGIN_NAME,
@@ -137,6 +139,83 @@ describe("PendingToolStore", () => {
     expect(store.hasPending()).toBe(false);
     expect(store.size()).toBe(0);
   });
+
+  test("aliases synthetic waiter when before() arrives later without duplicate emit, and clearConversation isolates sessions", async () => {
+    const store = createPendingToolStore();
+    const emitted: string[] = [];
+    store.onToolCall((c) => emitted.push(c.toolCallId));
+
+    // Waiter arrives first -> creates synthetic mcp:... call and emits once.
+    const wait1 = store.waitForResult({
+      conversationId: "conv-a",
+      stepIdx: 3,
+      toolName: "shell",
+      args: { command: "echo a" },
+    });
+    expect(emitted).toHaveLength(1);
+    const syntheticId = emitted[0]!;
+    expect(syntheticId.startsWith("mcp:conv-a:3:")).toBe(true);
+
+    // PreToolUse arrives later with real toolCallId -> must NOT re-emit and must keep syntheticId resolvable.
+    store.before({
+      toolCallId: "call_real_1",
+      conversationId: "conv-a",
+      stepIdx: 3,
+      toolName: "shell",
+      args: { command: "echo a" },
+    });
+    expect(emitted).toHaveLength(1);
+
+    // Another conversation in-flight concurrently.
+    store.before({
+      toolCallId: "call_conv_b",
+      conversationId: "conv-b",
+      stepIdx: 1,
+      toolName: "read",
+      args: { path: "b.txt" },
+    });
+    const waitB = store.waitForResult({ conversationId: "conv-b", stepIdx: 1 });
+
+    // Cancelling conv-b must not affect conv-a.
+    store.clearConversation("conv-b", "conv-b cancelled");
+    await expect(waitB).rejects.toThrow("conv-b cancelled");
+
+    expect(store.resolve({ toolCallId: syntheticId, output: "ok-a" })).toBe(true);
+    const resA = await wait1;
+    expect(resA.output).toBe("ok-a");
+    expect(store.size()).toBe(0);
+  });
+
+  test("before() without stepIdx aliases already-claimed synthetic waiter via fallback without duplicate emit", async () => {
+    const store = createPendingToolStore();
+    const emitted: string[] = [];
+    store.onToolCall((c) => emitted.push(c.toolCallId));
+
+    // Waiter arrives first (creates synthetic mcp:... entry and emits once).
+    const wait = store.waitForResult({
+      conversationId: "conv-no-step",
+      stepIdx: 7,
+      toolName: "shell",
+      args: { command: "echo hi" },
+    });
+    expect(emitted).toHaveLength(1);
+    const syntheticId = emitted[0]!;
+
+    // ACP tool_call arrives later WITHOUT stepIdx -> must alias to syntheticId and NOT re-emit.
+    const registered = store.before({
+      toolCallId: "tc-acp-7",
+      conversationId: "conv-no-step",
+      toolName: "shell",
+      args: { command: "echo hi" },
+    });
+    expect(registered.toolCallId).toBe(syntheticId);
+    expect(emitted).toHaveLength(1);
+
+    // Resolving via either syntheticId or real alias resolves the waiter cleanly.
+    expect(store.resolve({ toolCallId: syntheticId, output: "hi" })).toBe(true);
+    expect((await wait).output).toBe("hi");
+    expect(store.size()).toBe(0);
+  });
 });
 
 describe("McpToolServer", () => {
@@ -232,6 +311,178 @@ describe("McpToolServer", () => {
       expect(resultObj.content[0]?.text).toBe("note content");
     } finally {
       await server.stop();
+    }
+  });
+
+  test("does not abort tools/call after POST body finishes reading (delayed resolution)", async () => {
+    const pending = createPendingToolStore();
+    const server = new McpToolServer({ pending });
+    await server.start();
+
+    try {
+      const cfg = server.getMcpServerConfig();
+      const authHeader = cfg.headers?.[0]?.value ?? "";
+
+      pending.before({
+        toolCallId: "tc-delayed",
+        toolName: "shell",
+        args: { command: "opencode --version" },
+        conversationId: "conv-delay",
+        stepIdx: 2,
+      });
+
+      const callPromise = fetch(cfg.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: {
+            name: "shell",
+            arguments: { command: "opencode --version" },
+            _meta: {
+              "antigravity.google/conversation_id": "conv-delay",
+              progressToken: "conv-delay:2",
+            },
+          },
+        }),
+      });
+
+      // Delay >150ms so req 'end'/'close' have definitely fired in Bun/Node before resolution.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(pending.resolve({ toolCallId: "tc-delayed", output: "opencode v2.4.3\n" })).toBe(true);
+
+      const res = await callPromise;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        result: { content: Array<{ text: string }>; isError: boolean };
+      };
+      expect(body.result.isError).toBe(false);
+      expect(body.result.content[0]?.text).toBe("opencode v2.4.3\n");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("mcp-proxy.mjs routes concurrent stdio JSON-RPC calls to isolated McpToolServer via env", async () => {
+    const dir = makeTempDir();
+    const cfgPath = installMcpConfig(dir);
+    const written = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcpServers: { "opencode-tools": { command: string; args: string[] } };
+    };
+    expect(written.mcpServers["opencode-tools"].command).toBe("node");
+    expect(written.mcpServers["opencode-tools"].args).toEqual([resolveMcpProxyPath()]);
+
+    const pendingA = createPendingToolStore();
+    const pendingB = createPendingToolStore();
+    const serverA = new McpToolServer({ pending: pendingA });
+    const serverB = new McpToolServer({ pending: pendingB });
+    serverA.setTools("a", [{ name: "tool_a", description: "Tool A" }]);
+    serverB.setTools("b", [{ name: "tool_b", description: "Tool B" }]);
+    await serverA.start();
+    await serverB.start();
+
+    try {
+      const child = spawn(process.execPath, [resolveMcpProxyPath()], {
+        env: { ...process.env, ...serverA.getEnv() },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const responses = new Map<number, Record<string, unknown>>();
+      const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        buf += chunk;
+        let idx = buf.indexOf("\n");
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            const id = Number(parsed.id);
+            responses.set(id, parsed);
+            const w = waiters.get(id);
+            if (w) {
+              waiters.delete(id);
+              w(parsed);
+            }
+          }
+          idx = buf.indexOf("\n");
+        }
+      });
+
+      const waitId = (id: number) =>
+        responses.has(id)
+          ? Promise.resolve(responses.get(id)!)
+          : new Promise<Record<string, unknown>>((resolve) => waiters.set(id, resolve));
+
+      // Verify tools/list hits serverA (not serverB)
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })}\n`);
+      const listRes = await waitId(1);
+      const listTools = (listRes.result as { tools: Array<{ name: string }> }).tools;
+      expect(listTools.map((t) => t.name)).toEqual(["tool_a"]);
+
+      // Verify two concurrent tools/call requests resolve out-of-order without blocking each other
+      pendingA.before({ toolCallId: "c1", toolName: "tool_a", args: { n: 1 }, conversationId: "cv", stepIdx: 1 });
+      pendingA.before({ toolCallId: "c2", toolName: "tool_a", args: { n: 2 }, conversationId: "cv", stepIdx: 2 });
+
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "tool_a", arguments: { n: 1 }, _meta: { "antigravity.google/conversation_id": "cv", progressToken: "cv:1" } },
+        })}\n`,
+      );
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "tool_a", arguments: { n: 2 }, _meta: { "antigravity.google/conversation_id": "cv", progressToken: "cv:2" } },
+        })}\n`,
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      pendingA.resolve({ toolCallId: "c2", output: "second-first" });
+      const res3 = await waitId(3);
+      expect((res3.result as { content: Array<{ text: string }> }).content[0]?.text).toBe("second-first");
+
+      pendingA.resolve({ toolCallId: "c1", output: "first-second" });
+      const res2 = await waitId(2);
+      expect((res2.result as { content: Array<{ text: string }> }).content[0]?.text).toBe("first-second");
+
+      // Verify notifications/cancelled aborts an in-flight call without emitting a spurious error,
+      // and subsequent calls on the same proxy continue working.
+      pendingA.before({ toolCallId: "c3", toolName: "tool_a", args: { n: 3 }, conversationId: "cv", stepIdx: 3 });
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "tool_a", arguments: { n: 3 }, _meta: { "antigravity.google/conversation_id": "cv", progressToken: "cv:3" } },
+        })}\n`,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 4 } })}\n`,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(responses.has(4)).toBe(false);
+
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping", params: {} })}\n`);
+      const pingRes = await waitId(5);
+      expect(pingRes.result).toEqual({});
+
+      child.stdin.end();
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    } finally {
+      await serverA.stop();
+      await serverB.stop();
     }
   });
 });

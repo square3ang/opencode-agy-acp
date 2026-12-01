@@ -53,6 +53,8 @@ export interface AgySessionResolution {
   reminder?: string;
   /** Optional _meta passed to session/prompt. */
   meta?: Record<string, unknown>;
+  /** Optional cleanup invoked once when this turn finishes or is cancelled. */
+  onTurnEnd?: () => void;
 }
 
 export interface AgyLanguageModelOptions {
@@ -61,6 +63,8 @@ export interface AgyLanguageModelOptions {
   geminiHome?: string;
   /** Resolve or create the ACP transport + sessionId for a call. */
   resolveSession: (options: LanguageModelV3CallOptions) => Promise<AgySessionResolution> | AgySessionResolution;
+  /** Optional callback invoked when a suspended turn resumes on a tool-result turn. */
+  onResumeToolTurn?: (options: LanguageModelV3CallOptions, sessionId: string) => void;
   /** Pending tool store shared with HTTP MCP server + PreToolUse hook. */
   pending?: PendingToolStore;
   /** Prefix used by agy for OpenCode MCP tools (default: "mcp_opencode-tools_"). */
@@ -347,6 +351,8 @@ interface ActiveTurn {
   blockSeq: number;
   cancelling: boolean;
   cleanupAbort: (() => void) | null;
+  onTurnEnd?: () => void;
+  turnEnded: boolean;
 }
 
 export class AgyLanguageModel implements LanguageModelV3 {
@@ -390,6 +396,13 @@ export class AgyLanguageModel implements LanguageModelV3 {
       status: "pending",
     };
 
+    if (
+      turn.emittedToolCalls.has(normalized.toolCallId) ||
+      turn.bufferedInterceptedTools.some((t) => t.toolCallId === normalized.toolCallId)
+    ) {
+      return;
+    }
+
     if (turn.controller && !turn.suspendedForToolCall) {
       this.emitInterceptedToolCall(turn, normalized);
     } else {
@@ -397,18 +410,36 @@ export class AgyLanguageModel implements LanguageModelV3 {
     }
   }
 
-  async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
-    const resolved = await this.opts.resolveSession(options);
-    const { transport, sessionId } = resolved;
-    const toolResults = extractToolResults(options.prompt);
-    const existingTurn = this.activeTurns.get(sessionId);
+  /** Cancels any active/suspended turn for the given ACP sessionId. */
+  async cancelSession(sessionId: string, reason = "superseded"): Promise<void> {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn) return;
+    await this.cancelTurn(turn, reason);
+  }
 
-    const isResumingTurn = Boolean(existingTurn && existingTurn.suspendedForToolCall && toolResults.length > 0);
+  private findSuspendedTurnForToolResults(
+    toolResults: ReadonlyArray<ExtractedToolResult>,
+  ): ActiveTurn | undefined {
+    for (const tr of toolResults) {
+      for (const turn of this.activeTurns.values()) {
+        if (turn.suspendedForToolCall && turn.emittedToolCalls.has(tr.toolCallId)) {
+          return turn;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const toolResults = extractToolResults(options.prompt);
+    const matchedTurn =
+      toolResults.length > 0 ? this.findSuspendedTurnForToolResults(toolResults) : undefined;
 
     let turn: ActiveTurn;
-    if (isResumingTurn && existingTurn) {
-      turn = existingTurn;
+    if (matchedTurn) {
+      turn = matchedTurn;
       turn.suspendedForToolCall = false;
+      this.opts.onResumeToolTurn?.(options, turn.sessionId);
       for (const tr of toolResults) {
         this.opts.pending?.resolve({
           toolCallId: tr.toolCallId,
@@ -417,10 +448,30 @@ export class AgyLanguageModel implements LanguageModelV3 {
         });
       }
     } else {
-      if (existingTurn) {
-        await this.cancelTurn(existingTurn, "superseded");
+      const resolved = await this.opts.resolveSession(options);
+      const { transport, sessionId } = resolved;
+      const existingTurn = this.activeTurns.get(sessionId);
+      const isResumingTurn = Boolean(
+        existingTurn && existingTurn.suspendedForToolCall && toolResults.length > 0,
+      );
+
+      if (isResumingTurn && existingTurn) {
+        turn = existingTurn;
+        turn.suspendedForToolCall = false;
+        this.opts.onResumeToolTurn?.(options, turn.sessionId);
+        for (const tr of toolResults) {
+          this.opts.pending?.resolve({
+            toolCallId: tr.toolCallId,
+            output: tr.output,
+            isError: tr.isError,
+          });
+        }
+      } else {
+        if (existingTurn) {
+          await this.cancelTurn(existingTurn, "superseded");
+        }
+        turn = this.startNewTurn(transport, sessionId, options, resolved);
       }
-      turn = this.startNewTurn(transport, sessionId, options, resolved);
     }
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
@@ -562,6 +613,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
       blockSeq: 0,
       cancelling: false,
       cleanupAbort: null,
+      onTurnEnd: resolved.onTurnEnd,
+      turnEnded: false,
     };
 
     turn.unsubscribe = transport.onSessionUpdate((params) => {
@@ -571,7 +624,14 @@ export class AgyLanguageModel implements LanguageModelV3 {
       if (turn.controller && !turn.suspendedForToolCall) {
         this.processUpdate(turn, params.update);
       } else {
-        turn.bufferedUpdates.push(params.update);
+        // Register MCP/lazy tool_call updates immediately even while suspended so they bind
+        // to PendingToolStore (and alias/dedupe synthetic waiters) before resolve() cleans up.
+        const mcpCall = this.extractMcpToolCall(turn, params.update);
+        if (mcpCall) {
+          this.handleMcpToolCallUpdate(turn, mcpCall);
+        } else {
+          turn.bufferedUpdates.push(params.update);
+        }
       }
     });
 
@@ -624,52 +684,13 @@ export class AgyLanguageModel implements LanguageModelV3 {
         break;
       }
       case "tool_call": {
-        const rawName = update.name ?? update.title ?? "";
-        const toolCallId = update.toolCallId ?? `tc_${++turn.blockSeq}`;
-        const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
-        const lazyToolName =
-          rawName === "call_mcp_tool" &&
-          args.ServerName === this.mcpToolPrefix.replace(/^mcp_/, "").replace(/_$/, "") &&
-          typeof args.ToolName === "string"
-            ? args.ToolName
-            : null;
-        if (this.isMcpTool(rawName) || lazyToolName !== null) {
-          const strippedName = lazyToolName ?? this.stripMcpPrefix(rawName);
-          let unwrappedArgs: Record<string, unknown> = args;
-          if (lazyToolName !== null) {
-            const rawInner = args.Arguments;
-            if (rawInner && typeof rawInner === "object" && !Array.isArray(rawInner)) {
-              unwrappedArgs = rawInner as Record<string, unknown>;
-            } else if (typeof rawInner === "string") {
-              try {
-                const parsed = JSON.parse(rawInner);
-                unwrappedArgs =
-                  parsed && typeof parsed === "object" && !Array.isArray(parsed)
-                    ? (parsed as Record<string, unknown>)
-                    : {};
-              } catch {
-                unwrappedArgs = {};
-              }
-            } else {
-              unwrappedArgs = {};
-            }
-          }
-          // Register in PendingToolStore so HTTP MCP tools/call binds to this exact toolCallId
-          // even if PreToolUse did not arrive first.
-          this.opts.pending?.before({
-            toolCallId,
-            toolName: strippedName,
-            args: unwrappedArgs,
-            conversationId: turn.sessionId,
-          });
-          this.emitInterceptedToolCall(turn, {
-            toolCallId,
-            toolName: strippedName,
-            args: unwrappedArgs,
-            conversationId: turn.sessionId,
-            status: "pending",
-          });
+        const mcpCall = this.extractMcpToolCall(turn, update);
+        if (mcpCall) {
+          this.handleMcpToolCallUpdate(turn, mcpCall);
         } else {
+          const rawName = update.name ?? update.title ?? "";
+          const toolCallId = update.toolCallId ?? `tc_${++turn.blockSeq}`;
+          const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
           const ev: AcpToolCallEvent = {
             toolCallId,
             toolName: rawName,
@@ -684,11 +705,15 @@ export class AgyLanguageModel implements LanguageModelV3 {
       }
       case "tool_call_update": {
         const rawName = update.name ?? update.title ?? "";
-        if (!this.isMcpTool(rawName)) {
+        const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+        const isLazyBridgeTool =
+          rawName === "call_mcp_tool" &&
+          args.ServerName === this.mcpToolPrefix.replace(/^mcp_/, "").replace(/_$/, "");
+        if (!this.isMcpTool(rawName) && !isLazyBridgeTool) {
           const ev: AcpToolCallEvent = {
             toolCallId: update.toolCallId ?? "",
             toolName: rawName,
-            args: (update.args ?? update.rawInput ?? {}) as Record<string, unknown>,
+            args,
             conversationId: turn.sessionId,
             status: (update.status as AcpToolCallEvent["status"]) ?? "completed",
             result: update.rawOutput ?? update.content,
@@ -702,6 +727,91 @@ export class AgyLanguageModel implements LanguageModelV3 {
       default:
         break;
     }
+  }
+
+  private extractMcpToolCall(
+    turn: ActiveTurn,
+    update: AcpSessionUpdatePayload,
+  ): AcpToolCallEvent | null {
+    const kind = update.sessionUpdate ?? update.type;
+    if (kind !== "tool_call") return null;
+    const rawName = update.name ?? update.title ?? "";
+    const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+    const lazyToolName =
+      rawName === "call_mcp_tool" &&
+      args.ServerName === this.mcpToolPrefix.replace(/^mcp_/, "").replace(/_$/, "") &&
+      typeof args.ToolName === "string"
+        ? args.ToolName
+        : null;
+    if (!this.isMcpTool(rawName) && lazyToolName === null) {
+      return null;
+    }
+
+    const toolCallId = update.toolCallId ?? `tc_${++turn.blockSeq}`;
+    const strippedName = lazyToolName ?? this.stripMcpPrefix(rawName);
+    let unwrappedArgs: Record<string, unknown> = args;
+    if (lazyToolName !== null) {
+      const rawInner = args.Arguments;
+      if (rawInner && typeof rawInner === "object" && !Array.isArray(rawInner)) {
+        unwrappedArgs = rawInner as Record<string, unknown>;
+      } else if (typeof rawInner === "string") {
+        try {
+          const parsed = JSON.parse(rawInner);
+          unwrappedArgs =
+            parsed && typeof parsed === "object" && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : {};
+        } catch {
+          unwrappedArgs = {};
+        }
+      } else {
+        unwrappedArgs = {};
+      }
+    }
+
+    return {
+      toolCallId,
+      toolName: strippedName,
+      args: unwrappedArgs,
+      conversationId: turn.sessionId,
+      status: "pending",
+    };
+  }
+
+  private handleMcpToolCallUpdate(turn: ActiveTurn, call: AcpToolCallEvent): void {
+    // Register in PendingToolStore so MCP tools/call binds to this exact toolCallId
+    // (or aliases to an existing synthetic waiter) even if PreToolUse did not arrive first.
+    const registered = this.opts.pending?.before({
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      args: call.args,
+      conversationId: turn.sessionId,
+    });
+    const canonical: AcpToolCallEvent = {
+      toolCallId: registered?.toolCallId ?? call.toolCallId,
+      toolName: registered?.toolName ? this.stripMcpPrefix(registered.toolName) : call.toolName,
+      args: registered?.args ?? call.args,
+      conversationId: turn.sessionId,
+      stepIdx: registered?.stepIdx ?? call.stepIdx,
+      status: "pending",
+    };
+    if (
+      turn.emittedToolCalls.has(canonical.toolCallId) ||
+      turn.bufferedInterceptedTools.some((t) => t.toolCallId === canonical.toolCallId)
+    ) {
+      return;
+    }
+    if (turn.controller && !turn.suspendedForToolCall) {
+      this.emitInterceptedToolCall(turn, canonical);
+    } else {
+      turn.bufferedInterceptedTools.push(canonical);
+    }
+  }
+
+  private notifyTurnEnded(turn: ActiveTurn): void {
+    if (turn.turnEnded) return;
+    turn.turnEnded = true;
+    turn.onTurnEnd?.();
   }
 
   private emitTextDelta(turn: ActiveTurn, delta: string): void {
@@ -789,6 +899,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
     turn.controller = null;
     turn.unsubscribe();
     this.activeTurns.delete(turn.sessionId);
+    this.notifyTurnEnded(turn);
 
     if (!controller) return;
 
@@ -878,7 +989,12 @@ export class AgyLanguageModel implements LanguageModelV3 {
 
     turn.unsubscribe();
     this.activeTurns.delete(turn.sessionId);
-    this.opts.pending?.clear(reason);
+    this.notifyTurnEnded(turn);
+    if (this.opts.pending?.clearConversation) {
+      this.opts.pending.clearConversation(turn.sessionId, reason);
+    } else {
+      this.opts.pending?.clear(reason);
+    }
   }
 
   private isMcpTool(name: string): boolean {

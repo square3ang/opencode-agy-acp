@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SyncDecision, SyncMessage, SyncState } from "../types.js";
@@ -110,6 +110,7 @@ export function classifySync(
 
 export class SyncStore {
   private readonly entries = new Map<string, SyncState>();
+  private readonly deletedKeys = new Set<string>();
   private readonly filePath?: string;
 
   constructor(filePath?: string) {
@@ -124,6 +125,7 @@ export class SyncStore {
   }
 
   set(state: SyncState): void {
+    this.deletedKeys.delete(state.opencodeSessionId);
     this.entries.set(state.opencodeSessionId, {
       ...state,
       messageHashes: [...state.messageHashes],
@@ -133,7 +135,10 @@ export class SyncStore {
 
   delete(opencodeSessionId: string): boolean {
     const removed = this.entries.delete(opencodeSessionId);
-    if (removed) this.persist();
+    if (removed) {
+      this.deletedKeys.add(opencodeSessionId);
+      this.persist();
+    }
     return removed;
   }
 
@@ -147,6 +152,9 @@ export class SyncStore {
   }
 
   clear(): void {
+    for (const id of this.entries.keys()) {
+      this.deletedKeys.add(id);
+    }
     this.entries.clear();
     this.persist();
   }
@@ -171,10 +179,28 @@ export class SyncStore {
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true });
     const data: Record<string, SyncState> = {};
+    // Merge existing on-disk entries written by sibling workspace instances.
+    if (existsSync(this.filePath)) {
+      try {
+        const existing = JSON.parse(readFileSync(this.filePath, "utf8")) as Record<string, SyncState>;
+        for (const [id, state] of Object.entries(existing)) {
+          if (
+            !this.deletedKeys.has(id) &&
+            state &&
+            typeof state.agySessionId === "string" &&
+            Array.isArray(state.messageHashes)
+          ) {
+            data[id] = state;
+          }
+        }
+      } catch {
+        // overwrite corrupt file
+      }
+    }
     for (const [id, state] of this.entries) {
       data[id] = state;
     }
-    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
     writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
     renameSync(tmpPath, this.filePath);
   }

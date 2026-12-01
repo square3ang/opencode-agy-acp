@@ -113,6 +113,8 @@ export interface PendingToolStore {
   ): boolean;
   /** Reject and clear all pending tool calls (used on abort/interrupt/teardown). */
   clear(reason?: string): void;
+  /** Optional: reject and clear pending tool calls belonging to a single conversation. */
+  clearConversation?(conversationId: string, reason?: string): void;
 }
 
 export interface HookBridgeConfig {

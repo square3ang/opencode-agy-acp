@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentPromptSpec, InstructionEntry } from "../types.js";
 
@@ -67,7 +68,18 @@ export function writeAgentFile(geminiHome: string, spec: AgentPromptSpec): strin
   const content = `${frontmatter.join("\n")}\n\n${parts.join("\n\n")}\n`;
 
   const filePath = join(agentDir, "agent.md");
-  writeFileSync(filePath, content, "utf8");
+  if (existsSync(filePath)) {
+    try {
+      if (readFileSync(filePath, "utf8") === content) {
+        return filePath;
+      }
+    } catch {
+      // rewrite below
+    }
+  }
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmpPath, content, "utf8");
+  renameSync(tmpPath, filePath);
   return filePath;
 }
 

@@ -235,4 +235,28 @@ describe("SyncStore persistence & subagent cleanup", () => {
     expect(reloaded.get("sub-1")).toBeUndefined();
     expect(reloaded.get("main-1")?.agySessionId).toBe("agy-main-1");
   });
+
+  test("preserves sibling workspace sessions when two SyncStore instances persist concurrently", () => {
+    const dir = makeTempDir();
+    const storePath = join(dir, "shared-sync.json");
+    const ws1 = new SyncStore(storePath);
+    const ws2 = new SyncStore(storePath);
+
+    ws1.set(
+      makePrevState([{ role: "user", content: "from ws1" }], {
+        opencodeSessionId: "oc-ws1",
+        agySessionId: "agy-ws1",
+      }),
+    );
+    ws2.set(
+      makePrevState([{ role: "user", content: "from ws2" }], {
+        opencodeSessionId: "oc-ws2",
+        agySessionId: "agy-ws2",
+      }),
+    );
+
+    const reloaded = new SyncStore(storePath);
+    expect(reloaded.get("oc-ws1")?.agySessionId).toBe("agy-ws1");
+    expect(reloaded.get("oc-ws2")?.agySessionId).toBe("agy-ws2");
+  });
 });

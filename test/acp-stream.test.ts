@@ -20,6 +20,7 @@ import {
   type AcpStreamTransport,
 } from "../src/language-model/index.js";
 import type { PendingToolCall, PendingToolResult, PendingToolStore } from "../src/types.js";
+import { createPendingToolStore } from "../src/tools/index.js";
 
 const FIXTURES_DIR = join(import.meta.dir, "fixtures", "recordings");
 
@@ -334,6 +335,258 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     expect(secondFinish?.type === "finish" && secondFinish.finishReason.unified).toBe("stop");
 
     await conn.close();
+  });
+
+  test("resumes suspended tool turn by toolCallId even if resolveSession would return a different session", async () => {
+    const fixture = loadFixture<{
+      sessionId: string;
+      beforeToolUpdates: Array<Record<string, unknown>>;
+      afterToolUpdates: Array<Record<string, unknown>>;
+      promptResult: Record<string, unknown>;
+    }>("mcp-tool-roundtrip.json");
+
+    const pending = createFakePendingStore();
+    let promptCalls = 0;
+    let resolveCalls = 0;
+    const resumedSessions: string[] = [];
+
+    const spawnProcess: AcpSpawnFn = () =>
+      new FakeAcpChild(async (req, send) => {
+        if (req.method === "initialize") {
+          send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+        } else if (req.method === "session/new") {
+          send({ jsonrpc: "2.0", id: req.id, result: { sessionId: fixture.sessionId } });
+        } else if (req.method === "session/prompt") {
+          promptCalls++;
+          for (const update of fixture.beforeToolUpdates) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: fixture.sessionId, update },
+            });
+          }
+          await pending.waitForResolve("tc-mcp-1");
+          for (const update of fixture.afterToolUpdates) {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: fixture.sessionId, update },
+            });
+          }
+          send({ jsonrpc: "2.0", id: req.id, result: fixture.promptResult });
+        }
+      });
+
+    const conn = new AcpConnection({
+      cwd: "/tmp/project",
+      geminiHome: "/tmp/gemini-home",
+      spawnProcess,
+    });
+    await conn.initialize();
+    await conn.sessionNew({ cwd: "/tmp/project" });
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-hydrogen",
+      pending: pending.store,
+      onResumeToolTurn: (_opts, sid) => resumedSessions.push(sid),
+      resolveSession: () => {
+        resolveCalls++;
+        // Simulate a concurrent title-gen call having mutated sync state to a different sessionId.
+        return {
+          transport: conn,
+          sessionId: resolveCalls === 1 ? fixture.sessionId : "wrong-title-session",
+        };
+      },
+    });
+
+    const first = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Read README.md" }] }],
+    });
+    await collectStream(first.stream);
+
+    const second = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Read README.md" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-mcp-1",
+              toolName: "read_note",
+              output: { type: "text", value: "hello world" },
+            },
+          ],
+        },
+      ],
+    });
+    const secondParts = await collectStream(second.stream);
+
+    expect(promptCalls).toBe(1);
+    expect(resolveCalls).toBe(1);
+    expect(resumedSessions).toEqual([fixture.sessionId]);
+    const finalText = secondParts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(finalText).toBe("The note says: hello world.");
+    await conn.close();
+  });
+
+  test("waiter-first synthetic tool call followed by delayed ACP tool_call does not duplicate-emit on resume", async () => {
+    const pending = createPendingToolStore();
+    let emitAcpUpdate!: (params: { sessionId: string; update: Record<string, unknown> }) => void;
+    let finishPrompt!: () => void;
+    let turnEnds = 0;
+
+    const transport: AcpStreamTransport = {
+      sessionPrompt() {
+        return new Promise((resolve) => {
+          finishPrompt = () => resolve({ stopReason: "end_turn" });
+        });
+      },
+      async sessionCancel() {},
+      onSessionUpdate(listener) {
+        emitAcpUpdate = listener as typeof emitAcpUpdate;
+        return () => {};
+      },
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-hydrogen",
+      pending,
+      resolveSession: () => ({
+        transport,
+        sessionId: "sess-wf",
+        onTurnEnd: () => {
+          turnEnds += 1;
+        },
+      }),
+    });
+    const unsub = pending.onToolCall((call) => model.notifyInterceptedToolCall(call));
+
+    try {
+      const first = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run shell" }] }],
+      });
+
+      // 1. MCP tools/call arrives BEFORE ACP tool_call -> creates synthetic mcp:... call and suspends turn.
+      const waiterPromise = pending.waitForResult({
+        conversationId: "sess-wf",
+        stepIdx: 2,
+        toolName: "shell",
+        args: { command: "echo once" },
+      });
+
+      const firstParts = await collectStream(first.stream);
+      const emittedCalls = firstParts.filter((p) => p.type === "tool-call");
+      expect(emittedCalls).toHaveLength(1);
+      const syntheticId = emittedCalls[0]!.type === "tool-call" ? emittedCalls[0]!.toolCallId : "";
+      expect(syntheticId.startsWith("mcp:sess-wf:2:")).toBe(true);
+
+      // 2. ACP tool_call arrives while suspended (no stepIdx, real toolCallId).
+      emitAcpUpdate({
+        sessionId: "sess-wf",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-real-late",
+          name: "mcp_opencode-tools_shell",
+          rawInput: { command: "echo once" },
+        },
+      });
+
+      // 3. OpenCode returns tool-result for syntheticId -> must resolve waiter and NOT re-emit tc-real-late!
+      const second = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Run shell" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: syntheticId,
+                toolName: "shell",
+                output: { type: "text", value: "once" },
+              },
+            ],
+          },
+        ],
+      });
+
+      const resolved = await waiterPromise;
+      expect(resolved.output).toBe("once");
+
+      emitAcpUpdate({
+        sessionId: "sess-wf",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done: once" } },
+      });
+      finishPrompt();
+
+      const secondParts = await collectStream(second.stream);
+      expect(secondParts.filter((p) => p.type === "tool-call")).toHaveLength(0);
+      const text = secondParts
+        .filter((p) => p.type === "text-delta")
+        .map((p) => p.delta)
+        .join("");
+      expect(text).toBe("Done: once");
+      expect(turnEnds).toBe(1);
+    } finally {
+      unsub();
+    }
+  });
+
+  test("cancelSession scopes pending cleanup to the cancelled conversation and fires onTurnEnd once", async () => {
+    const pending = createPendingToolStore();
+    let turnEnds = 0;
+
+    // Another model/session has an unrelated pending tool call in the shared store.
+    pending.before({
+      toolCallId: "other-conv-tc",
+      toolName: "read",
+      args: { path: "x" },
+      conversationId: "sess-other",
+      stepIdx: 1,
+    });
+    const otherWait = pending.waitForResult({ conversationId: "sess-other", stepIdx: 1 });
+
+    const transport: AcpStreamTransport = {
+      sessionPrompt: () => new Promise(() => {}),
+      async sessionCancel() {},
+      onSessionUpdate: () => () => {},
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-hydrogen",
+      pending,
+      cancelDrainTimeoutMs: 20,
+      resolveSession: () => ({
+        transport,
+        sessionId: "sess-cancel-scoped",
+        onTurnEnd: () => {
+          turnEnds += 1;
+        },
+      }),
+    });
+
+    await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Work" }] }],
+    });
+    pending.before({
+      toolCallId: "this-conv-tc",
+      toolName: "shell",
+      args: { command: "sleep 10" },
+      conversationId: "sess-cancel-scoped",
+      stepIdx: 1,
+    });
+    const thisWait = pending.waitForResult({ conversationId: "sess-cancel-scoped", stepIdx: 1 });
+
+    await model.cancelSession("sess-cancel-scoped", "session replaced");
+    await expect(thisWait).rejects.toThrow("session replaced");
+    expect(turnEnds).toBe(1);
+
+    // The other conversation's pending tool call must remain intact.
+    expect(pending.resolve({ toolCallId: "other-conv-tc", output: "still-alive" })).toBe(true);
+    expect((await otherWait).output).toBe("still-alive");
   });
 
   test("enforces strict cancellation order: session/cancel -> drain -> pending.clear()", async () => {

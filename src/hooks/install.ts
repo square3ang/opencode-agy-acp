@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -76,9 +77,20 @@ export async function installHooksPlugin(
     },
   };
 
+  const writeIfChanged = async (filePath: string, content: string): Promise<void> => {
+    try {
+      if ((await readFile(filePath, "utf8")) === content) return;
+    } catch {
+      // file does not exist yet
+    }
+    const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
+  };
+
   await Promise.all([
-    writeFile(pluginJsonPath, `${JSON.stringify(pluginManifest, null, 2)}\n`, "utf8"),
-    writeFile(hooksJsonPath, `${JSON.stringify(hooksConfig, null, 2)}\n`, "utf8"),
+    writeIfChanged(pluginJsonPath, `${JSON.stringify(pluginManifest, null, 2)}\n`),
+    writeIfChanged(hooksJsonPath, `${JSON.stringify(hooksConfig, null, 2)}\n`),
   ]);
 
   return {

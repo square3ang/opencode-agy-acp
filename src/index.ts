@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Model, Plugin, Provider } from "@opencode/plugin";
@@ -13,6 +13,7 @@ import type {
   SyncMessage,
 } from "./types.js";
 import {
+  AcpConnection,
   AcpProcessManager,
   buildAgyEnv,
   type AcpPermissionRequestParams,
@@ -23,6 +24,7 @@ import {
   McpToolServer,
   MCP_SERVER_NAME,
   createPendingToolStore,
+  installMcpConfig,
   parseMcpToolName,
   type McpToolDefinition,
 } from "./tools/index.js";
@@ -110,7 +112,39 @@ function extractSystemParts(
 }
 
 function toSyncMessages(prompt: LanguageModelV3CallOptions["prompt"]): SyncMessage[] {
-  return prompt.map((msg) => ({ role: msg.role, content: msg.content }));
+  // Exclude volatile system prompt messages: instruction changes are tracked incrementally
+  // by diffTurnReminders/agent.md and must not force a fresh ACP session on every date/env change.
+  return prompt
+    .filter((msg) => msg.role !== "system")
+    .map((msg) => ({ role: msg.role, content: msg.content }));
+}
+
+interface AgyCallProviderOptions {
+  sessionId?: string;
+  agent?: string;
+  effort?: string;
+}
+
+function extractProviderOpts(
+  callOptions: LanguageModelV3CallOptions,
+): AgyCallProviderOptions | undefined {
+  const raw = callOptions.providerOptions?.[PROVIDER_ID] as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== "object") return undefined;
+  // OpenCode wraps flat `input.options` keys under `providerOptions[PROVIDER_ID]`;
+  // unwrap a nested `[PROVIDER_ID]` object too for backwards compatibility.
+  const nested = raw[PROVIDER_ID];
+  const source =
+    typeof raw.sessionId === "string" || typeof raw.agent === "string" || typeof raw.effort === "string"
+      ? raw
+      : nested && typeof nested === "object" && !Array.isArray(nested)
+        ? (nested as Record<string, unknown>)
+        : raw;
+  const rawEffort = typeof source.effort === "string" ? source.effort.trim() : undefined;
+  return {
+    sessionId: typeof source.sessionId === "string" ? source.sessionId : undefined,
+    agent: typeof source.agent === "string" ? source.agent : undefined,
+    effort: rawEffort && rawEffort !== "default" ? rawEffort : undefined,
+  };
 }
 
 function resolveSocketPath(geminiHome: string): string {
@@ -130,110 +164,75 @@ function extractResourceList(args?: Record<string, unknown>): string[] {
   return candidates.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
-interface SharedBridgeRuntime {
-  pending: ReturnType<typeof createPendingToolStore>;
-  mcpServer: McpToolServer;
-  hookServer: HookServer;
-  refCount: number;
-}
-
-const sharedBridgeRuntimes = new Map<string, Promise<SharedBridgeRuntime>>();
-
-async function acquireSharedBridge(config: AgyProviderConfig): Promise<SharedBridgeRuntime> {
-  let promise = sharedBridgeRuntimes.get(config.geminiHome);
-  if (!promise) {
-    promise = (async () => {
-      ensureIsolatedGeminiHome(config.geminiHome);
-      await installHooksPlugin(config.geminiHome);
-
-      const pending = createPendingToolStore();
-      const mcpServer = new McpToolServer({ pending, debug: config.debug });
-
-      // Preload cached OpenCode tool definitions so tools/list is never empty
-      // if agy acp connects immediately after an OpenCode service restart.
-      const toolsCachePath = join(config.geminiHome, "opencode-tools-cache.json");
-      if (existsSync(toolsCachePath)) {
-        try {
-          const cached = JSON.parse(readFileSync(toolsCachePath, "utf8")) as McpToolDefinition[];
-          if (Array.isArray(cached) && cached.length > 0) {
-            mcpServer.setTools("__cached__", cached);
-          }
-        } catch {
-          // ignore corrupt cache
-        }
-      }
-
-      await mcpServer.start();
-
-      // Register opencode-tools once in isolated <geminiHome>/config/mcp_config.json so all
-      // workspaces in this OpenCode process share one stable MCP endpoint and PendingToolStore.
-      writeFileSync(
-        join(config.geminiHome, "config", "mcp_config.json"),
-        JSON.stringify(
-          {
-            mcpServers: {
-              "opencode-tools": {
-                url: mcpServer.getUrl(),
-                headers: {
-                  Authorization: `Bearer ${mcpServer.getToken()}`,
-                },
-              },
-            },
-          },
-          null,
-          2,
-        ) + "\n",
-        "utf8",
-      );
-
-      const hookToken = randomBytes(24).toString("hex");
-      const socketPath = resolveSocketPath(config.geminiHome);
-      const hookServer = new HookServer({
-        socketPath,
-        token: hookToken,
-        pending,
-        debug: config.debug,
-      });
-      await hookServer.start();
-
-      return { pending, mcpServer, hookServer, refCount: 0 };
-    })();
-    sharedBridgeRuntimes.set(config.geminiHome, promise);
-    promise.catch(() => {
-      if (sharedBridgeRuntimes.get(config.geminiHome) === promise) {
-        sharedBridgeRuntimes.delete(config.geminiHome);
-      }
-    });
-  }
-  const runtime = await promise;
-  runtime.refCount += 1;
-  return runtime;
-}
-
-async function releaseSharedBridge(geminiHome: string, runtime: SharedBridgeRuntime): Promise<void> {
-  runtime.refCount -= 1;
-  if (runtime.refCount > 0) return;
-  sharedBridgeRuntimes.delete(geminiHome);
-  runtime.pending.clear("Plugin shutting down");
-  await runtime.hookServer.stop();
-  await runtime.mcpServer.stop();
-}
-
 const agyAcpPlugin: Plugin.Plugin = Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
     const config = resolveConfig(ctx.options as Record<string, unknown> | undefined);
-    const sharedBridge = await acquireSharedBridge(config);
-    const { pending, mcpServer, hookServer } = sharedBridge;
+    ensureIsolatedGeminiHome(config.geminiHome);
+    await installHooksPlugin(config.geminiHome);
+    installMcpConfig(config.geminiHome);
+
+    const pending = createPendingToolStore();
+    const mcpServer = new McpToolServer({ pending, debug: config.debug });
+
+    // Preload cached OpenCode tool definitions so tools/list is never empty
+    // if agy acp connects before the first session context hook fires.
+    const toolsCachePath = join(config.geminiHome, "opencode-tools-cache.json");
+    if (existsSync(toolsCachePath)) {
+      try {
+        const cached = JSON.parse(readFileSync(toolsCachePath, "utf8")) as McpToolDefinition[];
+        if (Array.isArray(cached) && cached.length > 0) {
+          mcpServer.setTools("__cached__", cached);
+        }
+      } catch {
+        // ignore corrupt cache
+      }
+    }
+
+    await mcpServer.start();
+
+    const hookToken = randomBytes(24).toString("hex");
+    const socketPath = resolveSocketPath(config.geminiHome);
+    const hookServer = new HookServer({
+      socketPath,
+      token: hookToken,
+      pending,
+      debug: config.debug,
+    });
+    await hookServer.start();
 
     const syncStore = createSyncStore(join(config.geminiHome, "opencode-sync-state.json"));
 
     const sessionStates = new Map<string, SessionRuntimeState>();
     const agyToOpencodeSession = new Map<string, string>();
     const writtenAgentPrompts = new Map<string, string>();
-    const loadedAgySessions = new Set<string>();
-    const appliedModelConfig = new Map<string, { model: string; effort?: string }>();
+    // Scope loaded sessions and applied model configs to each AcpConnection instance so
+    // an idle reap or crash+respawn never skips session/load or model config on the new process.
+    const loadedAgySessionsByConn = new WeakMap<AcpConnection, Set<string>>();
+    const appliedModelConfigByConn = new WeakMap<
+      AcpConnection,
+      Map<string, { model: string; effort?: string }>
+    >();
+    const getLoadedSessions = (conn: AcpConnection): Set<string> => {
+      let set = loadedAgySessionsByConn.get(conn);
+      if (!set) {
+        set = new Set<string>();
+        loadedAgySessionsByConn.set(conn, set);
+      }
+      return set;
+    };
+    const getAppliedConfigs = (
+      conn: AcpConnection,
+    ): Map<string, { model: string; effort?: string }> => {
+      let map = appliedModelConfigByConn.get(conn);
+      if (!map) {
+        map = new Map<string, { model: string; effort?: string }>();
+        appliedModelConfigByConn.set(conn, map);
+      }
+      return map;
+    };
     let lastActiveSessionId: string | undefined;
+    let lastActiveAgent: string | undefined;
 
     const checkPermission = async (
       conversationId: string,
@@ -302,7 +301,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
     const processManager = new AcpProcessManager({
       config,
-      extraEnv: hookServer.getEnv(),
+      extraEnv: {
+        ...hookServer.getEnv(),
+        ...mcpServer.getEnv(),
+      },
       onPermissionRequest: handleAcpPermissionRequest,
     });
 
@@ -441,6 +443,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const sessionId = String(input.sessionID);
           const agent = input.agent ? String(input.agent) : undefined;
           lastActiveSessionId = sessionId;
+          if (agent) lastActiveAgent = agent;
 
           const toolDefs: McpToolDefinition[] = Object.entries(input.tools).map(([name, def]) => ({
             name,
@@ -451,11 +454,9 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           if (toolDefs.length > 0) {
             mcpServer.setTools(sessionId, toolDefs);
             try {
-              writeFileSync(
-                join(config.geminiHome, "opencode-tools-cache.json"),
-                JSON.stringify(toolDefs),
-                "utf8",
-              );
+              const cacheTmp = `${toolsCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+              writeFileSync(cacheTmp, JSON.stringify(toolDefs), "utf8");
+              renameSync(cacheTmp, toolsCachePath);
             } catch {
               // best-effort cache
             }
@@ -507,16 +508,31 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             }
           }
 
-          input.options[PROVIDER_ID] = {
-            ...((input.options[PROVIDER_ID] as Record<string, unknown> | undefined) ?? {}),
-            sessionId,
-            agent,
-            effort: input.model.variant ? String(input.model.variant) : undefined,
-          };
+          // OpenCode wraps flat non-generation `input.options` keys under
+          // `callOptions.providerOptions[PROVIDER_ID]` when invoking LanguageModelV3.
+          // OpenCode uses variant="default" when no explicit effort is selected; agy rejects "default".
+          input.options.sessionId = sessionId;
+          if (agent) input.options.agent = agent;
+          const variant = input.model.variant ? String(input.model.variant).trim() : "";
+          if (variant && variant !== "default") {
+            input.options.effort = variant;
+          } else {
+            delete input.options.effort;
+          }
         },
         { providerID: PROVIDER_ID },
       ),
     );
+
+    const languageModels = new Map<string, AgyLanguageModel>();
+    const cancelSessionAcrossModels = async (
+      agySessionId: string,
+      reason: string,
+    ): Promise<void> => {
+      await Promise.all(
+        Array.from(languageModels.values()).map((lm) => lm.cancelSession(agySessionId, reason)),
+      );
+    };
 
     const createLanguageModel = (modelId: string): AgyLanguageModel =>
       new AgyLanguageModel({
@@ -524,114 +540,179 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         provider: PROVIDER_ID,
         geminiHome: config.geminiHome,
         pending,
-        resolveSession: async (
-          callOptions: LanguageModelV3CallOptions,
-        ): Promise<AgySessionResolution> => {
-          const providerOpts = callOptions.providerOptions?.[PROVIDER_ID] as
-            | { sessionId?: string; agent?: string; effort?: string }
-            | undefined;
+        onResumeToolTurn: (callOptions, resumedAgySessionId) => {
+          const providerOpts = extractProviderOpts(callOptions);
           const ocSessionId =
-            providerOpts?.sessionId ?? lastActiveSessionId ?? `ephemeral-${Date.now()}`;
-          const state = sessionStates.get(ocSessionId);
-          const agent = providerOpts?.agent ?? state?.agent;
-          const effort = providerOpts?.effort;
+            providerOpts?.sessionId ?? agyToOpencodeSession.get(resumedAgySessionId);
           const cwd = String(ctx.location.directory);
-
-          const conn = await processManager.acquire({ cwd, agent });
+          const prevSync = ocSessionId ? syncStore.get(ocSessionId) : undefined;
+          const agent =
+            providerOpts?.agent ??
+            (ocSessionId ? sessionStates.get(ocSessionId)?.agent : undefined) ??
+            prevSync?.agent;
+          processManager.touch(cwd, agent);
+          if (!ocSessionId) return;
           const syncMessages = toSyncMessages(callOptions.prompt);
-          const prevSync = syncStore.get(ocSessionId);
-          const lastPromptMsg = callOptions.prompt[callOptions.prompt.length - 1];
-          const isToolResultTurn = lastPromptMsg?.role === "tool";
           const classified = classifySync(prevSync, syncMessages, { agent });
-
-          let agySessionId: string;
-          let continueSession = false;
-          let initialContext: string | undefined;
-          let reminder: string | undefined;
-
-          // Never fork/replace an active ACP session mid-turn while resuming a suspended tool call.
-          if (isToolResultTurn && prevSync && loadedAgySessions.has(prevSync.agySessionId)) {
-            agySessionId = prevSync.agySessionId;
-            continueSession = true;
-          } else if (
-            prevSync &&
-            (classified.decision === "continue" || classified.decision === "catch-up")
-          ) {
-            agySessionId = prevSync.agySessionId;
-            if (!loadedAgySessions.has(agySessionId)) {
-              try {
-                await conn.sessionLoad({
-                  sessionId: agySessionId,
-                  cwd,
-                  mcpServers: [mcpServer.getMcpServerConfig()],
-                });
-                loadedAgySessions.add(agySessionId);
-                continueSession = true;
-              } catch {
-                const created = await conn.sessionNew({
-                  cwd,
-                  mcpServers: [mcpServer.getMcpServerConfig()],
-                });
-                agySessionId = created.sessionId;
-                loadedAgySessions.add(agySessionId);
-                continueSession = false;
-              }
-            } else {
-              continueSession = true;
-            }
-            if (continueSession && state?.pendingReminder) {
-              reminder = state.pendingReminder;
-              state.pendingReminder = undefined;
-            }
-          } else {
-            const created = await conn.sessionNew({
-              cwd,
-              mcpServers: [mcpServer.getMcpServerConfig()],
-            });
-            agySessionId = created.sessionId;
-            loadedAgySessions.add(agySessionId);
-            if (state) {
-              const entries: InstructionEntry[] = Object.entries(state.instructions).map(
-                ([key, text]) => ({ key, text }),
-              );
-              const built = buildInitialContext(entries);
-              if (built) initialContext = built;
-              state.pendingReminder = undefined;
-            }
-          }
-
-          if (!isToolResultTurn) {
-            const prevApplied = appliedModelConfig.get(agySessionId);
-            if (!prevApplied || prevApplied.model !== modelId) {
-              await conn.sessionSetConfigOption(agySessionId, "model", modelId);
-            }
-            if (effort && (!prevApplied || prevApplied.model !== modelId || prevApplied.effort !== effort)) {
-              await conn.sessionSetConfigOption(agySessionId, "thought_level", effort);
-            }
-            appliedModelConfig.set(agySessionId, { model: modelId, effort });
-          }
-
-          agyToOpencodeSession.set(agySessionId, ocSessionId);
           syncStore.set({
             opencodeSessionId: ocSessionId,
-            agySessionId,
+            agySessionId: resumedAgySessionId,
             fingerprint: classified.fingerprint,
             messageHashes: classified.messageHashes,
             agent,
             updatedAt: Date.now(),
           });
+        },
+        resolveSession: async (
+          callOptions: LanguageModelV3CallOptions,
+        ): Promise<AgySessionResolution> => {
+          const providerOpts = extractProviderOpts(callOptions);
+          const explicitSessionId = providerOpts?.sessionId;
+          const cwd = String(ctx.location.directory);
 
-          return {
-            transport: conn,
-            sessionId: agySessionId,
-            continueSession,
-            initialContext,
-            reminder,
-          };
+          // Calls without providerOpts.sessionId (e.g. concurrent title generation or utility
+          // prompts) must run in an isolated ephemeral ACP session so they never overwrite
+          // an active conversation's syncStore mapping or inject session instructions.
+          if (!explicitSessionId) {
+            const agent = providerOpts?.agent ?? lastActiveAgent;
+            const effort = providerOpts?.effort;
+            const conn = await processManager.acquire({ cwd, agent });
+            processManager.markActive(cwd, agent, true);
+            try {
+              const created = await conn.sessionNew({ cwd, mcpServers: [] });
+              const agySessionId = created.sessionId;
+              await conn.sessionSetConfigOption(agySessionId, "model", modelId);
+              if (effort) {
+                await conn.sessionSetConfigOption(agySessionId, "thought_level", effort);
+              }
+              return {
+                transport: conn,
+                sessionId: agySessionId,
+                continueSession: false,
+                onTurnEnd: () => processManager.markActive(cwd, agent, false),
+              };
+            } catch (err) {
+              processManager.markActive(cwd, agent, false);
+              throw err;
+            }
+          }
+
+          const ocSessionId = explicitSessionId;
+          const state = sessionStates.get(ocSessionId);
+          const agent = providerOpts?.agent ?? state?.agent;
+          const effort = providerOpts?.effort;
+
+          const conn = await processManager.acquire({ cwd, agent });
+          processManager.markActive(cwd, agent, true);
+          try {
+            const loadedAgySessions = getLoadedSessions(conn);
+            const appliedModelConfig = getAppliedConfigs(conn);
+            const syncMessages = toSyncMessages(callOptions.prompt);
+            const prevSync = syncStore.get(ocSessionId);
+            const lastPromptMsg = callOptions.prompt[callOptions.prompt.length - 1];
+            const isToolResultTurn = lastPromptMsg?.role === "tool";
+            const classified = classifySync(prevSync, syncMessages, { agent });
+
+            let agySessionId: string;
+            let continueSession = false;
+            let initialContext: string | undefined;
+            let reminder: string | undefined;
+
+            // Never fork/replace an active ACP session mid-turn while resuming a suspended tool call.
+            if (isToolResultTurn && prevSync && loadedAgySessions.has(prevSync.agySessionId)) {
+              agySessionId = prevSync.agySessionId;
+              continueSession = true;
+            } else if (
+              prevSync &&
+              (classified.decision === "continue" || classified.decision === "catch-up")
+            ) {
+              agySessionId = prevSync.agySessionId;
+              if (!loadedAgySessions.has(agySessionId)) {
+                try {
+                  await conn.sessionLoad({
+                    sessionId: agySessionId,
+                    cwd,
+                    mcpServers: [],
+                  });
+                  loadedAgySessions.add(agySessionId);
+                  continueSession = true;
+                } catch {
+                  const created = await conn.sessionNew({
+                    cwd,
+                    mcpServers: [],
+                  });
+                  agySessionId = created.sessionId;
+                  loadedAgySessions.add(agySessionId);
+                  continueSession = false;
+                }
+              } else {
+                continueSession = true;
+              }
+              if (continueSession && state?.pendingReminder) {
+                reminder = state.pendingReminder;
+                state.pendingReminder = undefined;
+              }
+            } else {
+              const created = await conn.sessionNew({
+                cwd,
+                mcpServers: [],
+              });
+              agySessionId = created.sessionId;
+              loadedAgySessions.add(agySessionId);
+              if (state) {
+                const entries: InstructionEntry[] = Object.entries(state.instructions).map(
+                  ([key, text]) => ({ key, text }),
+                );
+                const built = buildInitialContext(entries);
+                if (built) initialContext = built;
+                state.pendingReminder = undefined;
+              }
+            }
+
+            // If a previous ACP session for this conversation still has a suspended turn
+            // (e.g. after Ctrl+C mid-tool + agent/model switch or fresh session), cancel it.
+            if (!isToolResultTurn) {
+              if (prevSync && prevSync.agySessionId !== agySessionId) {
+                await cancelSessionAcrossModels(prevSync.agySessionId, "session replaced");
+              } else {
+                await cancelSessionAcrossModels(agySessionId, "superseded");
+              }
+
+              const prevApplied = appliedModelConfig.get(agySessionId);
+              if (!prevApplied || prevApplied.model !== modelId) {
+                await conn.sessionSetConfigOption(agySessionId, "model", modelId);
+              }
+              if (effort && (!prevApplied || prevApplied.model !== modelId || prevApplied.effort !== effort)) {
+                await conn.sessionSetConfigOption(agySessionId, "thought_level", effort);
+              }
+              appliedModelConfig.set(agySessionId, { model: modelId, effort });
+            }
+
+            agyToOpencodeSession.set(agySessionId, ocSessionId);
+            syncStore.set({
+              opencodeSessionId: ocSessionId,
+              agySessionId,
+              fingerprint: classified.fingerprint,
+              messageHashes: classified.messageHashes,
+              agent,
+              updatedAt: Date.now(),
+            });
+
+            return {
+              transport: conn,
+              sessionId: agySessionId,
+              continueSession,
+              initialContext,
+              reminder,
+              onTurnEnd: () => processManager.markActive(cwd, agent, false),
+            };
+          } catch (err) {
+            processManager.markActive(cwd, agent, false);
+            throw err;
+          }
         },
       });
 
-    const languageModels = new Map<string, AgyLanguageModel>();
     const unsubscribePendingToolCalls = pending.onToolCall((call) => {
       for (const lm of languageModels.values()) {
         lm.notifyInterceptedToolCall(call);
@@ -701,7 +782,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             }
             hookServer.clearReminders(synced.agySessionId);
             syncStore.delete(sessionId);
-            loadedAgySessions.delete(synced.agySessionId);
+            getLoadedSessions(conn).delete(synced.agySessionId);
             input.result = {
               summary: chunks.join("").trim() || "Session compacted via agy /compact.",
             };
@@ -713,7 +794,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           if (synced) {
             hookServer.clearReminders(synced.agySessionId);
             syncStore.delete(sessionId);
-            loadedAgySessions.delete(synced.agySessionId);
+            await cancelSessionAcrossModels(synced.agySessionId, "compacted");
           }
           const state = sessionStates.get(sessionId);
           if (state) {
@@ -728,7 +809,9 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
       unsubscribePendingToolCalls();
       await Promise.allSettled(registrations.map((r) => r.dispose()));
       await processManager.disposeAll();
-      await releaseSharedBridge(config.geminiHome, sharedBridge);
+      pending.clear("Plugin shutting down");
+      await hookServer.stop();
+      await mcpServer.stop();
     };
   },
 });

@@ -18,6 +18,7 @@ export type ToolCallListener = (call: PendingToolCall) => void;
 
 interface PendingEntry {
   call: PendingToolCall;
+  aliases: Set<string>;
   stepKey?: string;
   fallbackKey?: string;
   promise: Promise<PendingToolResult>;
@@ -76,7 +77,10 @@ export class DefaultPendingToolStore implements PendingToolStore {
   }
 
   before(call: Omit<PendingToolCall, "createdAt">): PendingToolCall {
-    const existing = this.byId.get(call.toolCallId);
+    const normalizedCallId =
+      call.toolCallId ||
+      `pre:${call.conversationId ?? ""}:${call.stepIdx ?? ""}:${randomUUID()}`;
+    const existing = this.byId.get(normalizedCallId);
     if (existing) {
       // Backfill stepIdx when ACP tool_call registered first and PreToolUse arrives with stepIdx.
       if (
@@ -97,10 +101,12 @@ export class DefaultPendingToolStore implements PendingToolStore {
 
     const fullCall: PendingToolCall = {
       ...call,
+      toolCallId: normalizedCallId,
       createdAt: Date.now(),
     };
 
-    // If a waiter already arrived for the same (conversationId, stepIdx), bind to it.
+    // If a waiter already arrived for the same (conversationId, stepIdx), alias both IDs
+    // to the same entry without re-emitting an already-emitted synthetic call.
     const stepKey =
       call.conversationId !== undefined && call.stepIdx !== undefined
         ? makeStepKey(call.conversationId, call.stepIdx)
@@ -111,12 +117,55 @@ export class DefaultPendingToolStore implements PendingToolStore {
       if (existingId !== undefined) {
         const waiterEntry = this.byId.get(existingId);
         if (waiterEntry && !waiterEntry.settled) {
-          this.byId.delete(existingId);
-          waiterEntry.call = fullCall;
+          waiterEntry.aliases.add(fullCall.toolCallId);
           this.byId.set(fullCall.toolCallId, waiterEntry);
-          this.byStep.set(stepKey, fullCall.toolCallId);
-          this.emitToolCall(fullCall);
-          return fullCall;
+          if (!waiterEntry.claimed) {
+            waiterEntry.call = fullCall;
+            this.byStep.set(stepKey, fullCall.toolCallId);
+            this.emitToolCall(fullCall);
+          }
+          return waiterEntry.call;
+        }
+      }
+    } else if (fullCall.toolName) {
+      // When ACP tool_call arrives without stepIdx after an MCP tools/call synthetic waiter
+      // already claimed this tool call, alias to that synthetic waiter instead of duplicating.
+      const fallbackKey = makeFallbackKey(
+        fullCall.conversationId,
+        fullCall.toolName,
+        fullCall.args,
+      );
+      const queue = this.byFallback.get(fallbackKey);
+      if (queue) {
+        for (const existingId of queue) {
+          const waiterEntry = this.byId.get(existingId);
+          if (
+            waiterEntry &&
+            !waiterEntry.settled &&
+            waiterEntry.claimed &&
+            waiterEntry.aliases.size === 1 &&
+            waiterEntry.call.toolCallId.startsWith("mcp:")
+          ) {
+            waiterEntry.aliases.add(fullCall.toolCallId);
+            this.byId.set(fullCall.toolCallId, waiterEntry);
+            return waiterEntry.call;
+          }
+        }
+      }
+      for (const waiterEntry of new Set(this.byId.values())) {
+        if (
+          !waiterEntry.settled &&
+          waiterEntry.claimed &&
+          waiterEntry.aliases.size === 1 &&
+          waiterEntry.call.toolCallId.startsWith("mcp:") &&
+          waiterEntry.call.toolName === fullCall.toolName &&
+          (fullCall.conversationId === undefined ||
+            waiterEntry.call.conversationId === undefined ||
+            waiterEntry.call.conversationId === fullCall.conversationId)
+        ) {
+          waiterEntry.aliases.add(fullCall.toolCallId);
+          this.byId.set(fullCall.toolCallId, waiterEntry);
+          return waiterEntry.call;
         }
       }
     }
@@ -238,7 +287,8 @@ export class DefaultPendingToolStore implements PendingToolStore {
 
   clear(reason?: string): void {
     const err = new Error(reason ?? "Pending tool calls cleared");
-    for (const entry of this.byId.values()) {
+    const uniqueEntries = new Set(this.byId.values());
+    for (const entry of uniqueEntries) {
       if (!entry.settled) {
         entry.settled = true;
         entry.reject(err);
@@ -249,12 +299,32 @@ export class DefaultPendingToolStore implements PendingToolStore {
     this.byFallback.clear();
   }
 
+  clearConversation(conversationId: string, reason?: string): void {
+    const err = new Error(reason ?? "Pending tool calls cleared");
+    const toRemove: PendingEntry[] = [];
+    const seen = new Set<PendingEntry>();
+    for (const entry of this.byId.values()) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      if (entry.call.conversationId === conversationId) {
+        toRemove.push(entry);
+      }
+    }
+    for (const entry of toRemove) {
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(err);
+      }
+      this.cleanupEntry(entry);
+    }
+  }
+
   get(toolCallId: string): PendingToolCall | undefined {
     return this.byId.get(toolCallId)?.call;
   }
 
   hasPending(): boolean {
-    for (const entry of this.byId.values()) {
+    for (const entry of new Set(this.byId.values())) {
       if (!entry.settled) return true;
     }
     return false;
@@ -262,7 +332,7 @@ export class DefaultPendingToolStore implements PendingToolStore {
 
   size(): number {
     let count = 0;
-    for (const entry of this.byId.values()) {
+    for (const entry of new Set(this.byId.values())) {
       if (!entry.settled) count += 1;
     }
     return count;
@@ -288,6 +358,7 @@ export class DefaultPendingToolStore implements PendingToolStore {
 
     return {
       call,
+      aliases: new Set([call.toolCallId]),
       stepKey,
       fallbackKey,
       promise,
@@ -369,18 +440,25 @@ export class DefaultPendingToolStore implements PendingToolStore {
   }
 
   private cleanupEntry(entry: PendingEntry): void {
-    this.byId.delete(entry.call.toolCallId);
+    for (const alias of entry.aliases) {
+      if (this.byId.get(alias) === entry) {
+        this.byId.delete(alias);
+      }
+    }
     if (
       entry.stepKey !== undefined &&
-      this.byStep.get(entry.stepKey) === entry.call.toolCallId
+      entry.aliases.has(this.byStep.get(entry.stepKey) ?? "")
     ) {
       this.byStep.delete(entry.stepKey);
     }
     if (entry.fallbackKey !== undefined) {
       const queue = this.byFallback.get(entry.fallbackKey);
       if (queue) {
-        const idx = queue.indexOf(entry.call.toolCallId);
-        if (idx !== -1) queue.splice(idx, 1);
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (entry.aliases.has(queue[i] ?? "")) {
+            queue.splice(i, 1);
+          }
+        }
         if (queue.length === 0) {
           this.byFallback.delete(entry.fallbackKey);
         }

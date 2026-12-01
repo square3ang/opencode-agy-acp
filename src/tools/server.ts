@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -6,6 +7,8 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   AcpMcpServerConfig,
   PendingToolResult,
@@ -51,6 +54,61 @@ interface PendingStoreWithFallback extends PendingToolStore {
     key: WaitForResultKey,
     signal?: AbortSignal,
   ): Promise<PendingToolResult>;
+}
+
+export function resolveMcpProxyPath(): string {
+  return fileURLToPath(new URL("./mcp-proxy.mjs", import.meta.url));
+}
+
+export interface InstallMcpConfigOptions {
+  proxyPath?: string;
+  nodeBinary?: string;
+  serverName?: string;
+}
+
+/**
+ * Installs a static `<geminiHome>/config/mcp_config.json` that launches `mcp-proxy.mjs`.
+ * The proxy routes each `agy acp` process to its spawning plugin instance via
+ * `OPENCODE_AGY_MCP_URL` / `OPENCODE_AGY_MCP_TOKEN`, preventing multi-workspace or
+ * multi-process port clobbering and avoiding Go's 60s HTTP ResponseHeaderTimeout.
+ */
+export function installMcpConfig(
+  geminiHome: string,
+  options: InstallMcpConfigOptions = {},
+): string {
+  const proxyPath = options.proxyPath ?? resolveMcpProxyPath();
+  const nodeBinary = options.nodeBinary ?? "node";
+  const serverName = options.serverName ?? MCP_SERVER_NAME;
+  const configPath = join(geminiHome, "config", "mcp_config.json");
+  const nextContent =
+    JSON.stringify(
+      {
+        mcpServers: {
+          [serverName]: {
+            command: nodeBinary,
+            args: [proxyPath],
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n";
+
+  if (existsSync(configPath)) {
+    try {
+      if (readFileSync(configPath, "utf8") === nextContent) {
+        return configPath;
+      }
+    } catch {
+      // rewrite below
+    }
+  }
+
+  mkdirSync(dirname(configPath), { recursive: true });
+  const tmpPath = `${configPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmpPath, nextContent, "utf8");
+  renameSync(tmpPath, configPath);
+  return configPath;
 }
 
 export function parseMcpToolName(
@@ -130,6 +188,9 @@ export class McpToolServer {
     const server = createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+    // Long-running OpenCode tools or permission prompts must not hit Node/Bun HTTP timeouts.
+    server.requestTimeout = 0;
+    server.headersTimeout = 0;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -165,6 +226,13 @@ export class McpToolServer {
 
   getToken(): string {
     return this.token;
+  }
+
+  getEnv(): Record<string, string> {
+    return {
+      OPENCODE_AGY_MCP_URL: this.getUrl(),
+      OPENCODE_AGY_MCP_TOKEN: this.token,
+    };
   }
 
   getMcpServerConfig(): AcpMcpServerConfig {
@@ -344,12 +412,14 @@ export class McpToolServer {
     const stepIdx = parseStepIdxFromProgressToken(meta?.progressToken);
 
     const abortController = new AbortController();
+    // Listen on `res` (not `req`): in Node 16+ and Bun, `req` emits "close" as soon as
+    // the POST body finishes reading while the HTTP response is still waiting for the tool.
     const onClose = () => {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.writableFinished) {
         abortController.abort(new Error("MCP client disconnected"));
       }
     };
-    req.on("close", onClose);
+    res.on("close", onClose);
 
     try {
       const result = await this.pending.waitForResult(
@@ -379,7 +449,7 @@ export class McpToolServer {
         },
       });
     } finally {
-      req.off("close", onClose);
+      res.off("close", onClose);
     }
   }
 
