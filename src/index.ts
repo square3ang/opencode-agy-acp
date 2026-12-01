@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Model, Plugin, Provider } from "@opencode/plugin";
@@ -148,6 +148,21 @@ async function acquireSharedBridge(config: AgyProviderConfig): Promise<SharedBri
 
       const pending = createPendingToolStore();
       const mcpServer = new McpToolServer({ pending, debug: config.debug });
+
+      // Preload cached OpenCode tool definitions so tools/list is never empty
+      // if agy acp connects immediately after an OpenCode service restart.
+      const toolsCachePath = join(config.geminiHome, "opencode-tools-cache.json");
+      if (existsSync(toolsCachePath)) {
+        try {
+          const cached = JSON.parse(readFileSync(toolsCachePath, "utf8")) as McpToolDefinition[];
+          if (Array.isArray(cached) && cached.length > 0) {
+            mcpServer.setTools("__cached__", cached);
+          }
+        } catch {
+          // ignore corrupt cache
+        }
+      }
+
       await mcpServer.start();
 
       // Register opencode-tools once in isolated <geminiHome>/config/mcp_config.json so all
@@ -433,7 +448,18 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             inputSchema: def.input as Record<string, unknown>,
             annotations: { readOnlyHint: false },
           }));
-          mcpServer.setTools(sessionId, toolDefs);
+          if (toolDefs.length > 0) {
+            mcpServer.setTools(sessionId, toolDefs);
+            try {
+              writeFileSync(
+                join(config.geminiHome, "opencode-tools-cache.json"),
+                JSON.stringify(toolDefs),
+                "utf8",
+              );
+            } catch {
+              // best-effort cache
+            }
+          }
 
           const { agentPrompt, instructions: nextInstructions } = extractSystemParts(
             input.system as ReadonlyArray<{ text?: string; metadata?: Record<string, unknown> }>,

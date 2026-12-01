@@ -95,7 +95,9 @@ export class McpToolServer {
 
   setTools(sessionId: string, tools: McpToolDefinition[]): void {
     this.toolsBySession.set(sessionId, tools);
-    this.lastSessionId = sessionId;
+    if (tools.length > 0 || this.lastSessionId === undefined) {
+      this.lastSessionId = sessionId;
+    }
   }
 
   getTools(sessionId?: string): McpToolDefinition[] {
