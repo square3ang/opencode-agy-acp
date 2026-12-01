@@ -150,6 +150,9 @@ export interface AcpSessionUpdatePayload {
   isError?: boolean;
   currentModeId?: string;
   availableCommands?: unknown[];
+  used?: number;
+  size?: number;
+  cost?: { amount?: number; currency?: string };
   [key: string]: unknown;
 }
 

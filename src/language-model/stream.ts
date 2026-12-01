@@ -334,6 +334,22 @@ function extractChunkText(update: AcpSessionUpdatePayload): string {
   return "";
 }
 
+function extractUsageFromUpdate(update: AcpSessionUpdatePayload): AcpRawUsage | undefined {
+  if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
+    return {
+      inputTokens: update.used,
+      outputTokens: 0,
+      totalTokens: update.used,
+    };
+  }
+  return undefined;
+}
+
+function hasPositiveUsage(raw?: AcpRawUsage): boolean {
+  if (!raw) return false;
+  return (raw.inputTokens ?? 0) > 0 || (raw.outputTokens ?? 0) > 0 || (raw.totalTokens ?? 0) > 0;
+}
+
 interface ActiveTurn {
   sessionId: string;
   transport: AcpStreamTransport;
@@ -342,6 +358,7 @@ interface ActiveTurn {
   promptSettled: boolean;
   promptResult?: AcpSessionPromptResult;
   promptError?: unknown;
+  latestUsage?: AcpRawUsage;
   controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> | null;
   suspendedForToolCall: boolean;
   bufferedUpdates: AcpSessionUpdatePayload[];
@@ -365,6 +382,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
   private readonly mcpToolPrefix: string;
   private readonly cancelDrainTimeoutMs: number;
   private readonly activeTurns = new Map<string, ActiveTurn>();
+  private readonly lastSessionUsage = new Map<string, AcpRawUsage>();
 
   constructor(options: AgyLanguageModelOptions) {
     this.opts = options;
@@ -604,6 +622,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       unsubscribe: () => {},
       promptPromise: Promise.resolve({}),
       promptSettled: false,
+      latestUsage: resolved.continueSession ? this.lastSessionUsage.get(sessionId) : undefined,
       controller: null,
       suspendedForToolCall: false,
       bufferedUpdates: [],
@@ -624,6 +643,12 @@ export class AgyLanguageModel implements LanguageModelV3 {
       if (turn.controller && !turn.suspendedForToolCall) {
         this.processUpdate(turn, params.update);
       } else {
+        // Capture usage_update immediately so tool-call finishes always see the latest count.
+        const kind = params.update.sessionUpdate ?? params.update.type;
+        if (kind === "usage_update") {
+          this.captureUsageUpdate(turn, params.update);
+          return;
+        }
         // Register MCP/lazy tool_call updates immediately even while suspended so they bind
         // to PendingToolStore (and alias/dedupe synthetic waiters) before resolve() cleans up.
         const mcpCall = this.extractMcpToolCall(turn, params.update);
@@ -724,9 +749,20 @@ export class AgyLanguageModel implements LanguageModelV3 {
         }
         break;
       }
+      case "usage_update": {
+        this.captureUsageUpdate(turn, update);
+        break;
+      }
       default:
         break;
     }
+  }
+
+  private captureUsageUpdate(turn: ActiveTurn, update: AcpSessionUpdatePayload): void {
+    const captured = extractUsageFromUpdate(update);
+    if (!captured) return;
+    turn.latestUsage = captured;
+    this.lastSessionUsage.set(turn.sessionId, captured);
   }
 
   private extractMcpToolCall(
@@ -867,15 +903,21 @@ export class AgyLanguageModel implements LanguageModelV3 {
       input: JSON.stringify(call.args ?? {}),
     });
 
+    const rawUsage = turn.latestUsage;
+    const usage = toLanguageModelV3Usage(rawUsage);
     const finishReason: LanguageModelV3FinishReason = {
       unified: "tool-calls",
       raw: "tool_calls",
     };
-    this.recordStreamEvent(turn.sessionId, { type: "finish", finishReason });
+    this.recordStreamEvent(turn.sessionId, {
+      type: "finish",
+      finishReason,
+      usage: rawUsage ? toAcpUsage(rawUsage) : undefined,
+    });
     controller.enqueue({
       type: "finish",
       finishReason,
-      usage: emptyUsage(),
+      usage,
     });
 
     turn.suspendedForToolCall = true;
@@ -918,18 +960,24 @@ export class AgyLanguageModel implements LanguageModelV3 {
       return;
     }
 
-    const usage = toLanguageModelV3Usage(turn.promptResult?.usage);
+    const rawUsage = hasPositiveUsage(turn.promptResult?.usage)
+      ? turn.promptResult!.usage
+      : (turn.latestUsage ?? turn.promptResult?.usage);
+    if (rawUsage && !turn.latestUsage && hasPositiveUsage(rawUsage)) {
+      this.lastSessionUsage.set(turn.sessionId, rawUsage);
+    }
+    const usage = toLanguageModelV3Usage(rawUsage);
     const finishReason = toFinishReason(turn.promptResult?.stopReason);
-    if (turn.promptResult?.usage) {
+    if (rawUsage) {
       this.recordStreamEvent(turn.sessionId, {
         type: "usage",
-        usage: toAcpUsage(turn.promptResult.usage),
+        usage: toAcpUsage(rawUsage),
       });
     }
     this.recordStreamEvent(turn.sessionId, {
       type: "finish",
       finishReason,
-      usage: turn.promptResult?.usage ? toAcpUsage(turn.promptResult.usage) : undefined,
+      usage: rawUsage ? toAcpUsage(rawUsage) : undefined,
     });
     controller.enqueue({
       type: "finish",
@@ -989,6 +1037,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
 
     turn.unsubscribe();
     this.activeTurns.delete(turn.sessionId);
+    this.lastSessionUsage.delete(turn.sessionId);
     this.notifyTurnEnded(turn);
     if (this.opts.pending?.clearConversation) {
       this.opts.pending.clearConversation(turn.sessionId, reason);

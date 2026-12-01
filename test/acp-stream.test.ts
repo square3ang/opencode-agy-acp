@@ -738,4 +738,117 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
 
     await manager.disposeAll();
   });
+
+  test("captures usage_update for tool-call finishes and finalizeTurn fallback without clobbering with 0", async () => {
+    const pending = createFakePendingStore();
+    let emitUpdate!: (params: { sessionId: string; update: Record<string, unknown> }) => void;
+    let finishPrompt!: (res?: Record<string, unknown>) => void;
+    let turnNum = 0;
+
+    const transport: AcpStreamTransport = {
+      sessionPrompt() {
+        turnNum++;
+        return new Promise((resolve) => {
+          finishPrompt = (res) => resolve((res ?? { stopReason: "end_turn" }) as any);
+        });
+      },
+      async sessionCancel() {},
+      onSessionUpdate(listener) {
+        emitUpdate = listener as typeof emitUpdate;
+        return () => {};
+      },
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-hydrogen",
+      pending: pending.store,
+      resolveSession: () => ({
+        transport,
+        sessionId: "sess-usage",
+        continueSession: turnNum > 0,
+      }),
+    });
+
+    // Turn 1: initial used:0 ignored, positive usage_update emitted on tool-call finish,
+    // then updated usage_update used as fallback when promptResult omits usage.
+    const t1 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Check file" }] }],
+    });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 10367, size: 1048576 } });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-usage-1",
+        name: "mcp_opencode-tools_read",
+        rawInput: { path: "package.json" },
+      },
+    });
+    const t1Parts = await collectStream(t1.stream);
+    const t1Finish = t1Parts.find((p) => p.type === "finish");
+    expect(t1Finish?.type).toBe("finish");
+    if (t1Finish?.type === "finish") {
+      expect(t1Finish.finishReason.unified).toBe("tool-calls");
+      expect(t1Finish.usage.inputTokens.total).toBe(10367);
+      expect(t1Finish.usage.inputTokens.noCache).toBe(10367);
+      expect(t1Finish.usage.outputTokens.total).toBe(0);
+    }
+
+    // Resume turn 1 with tool result -> receives higher usage_update, then used:0 (ignored), then promptResult without usage.
+    const t1Resume = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Check file" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-usage-1",
+              toolName: "read",
+              output: { type: "text", value: "{}" },
+            },
+          ],
+        },
+      ],
+    });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 10827, size: 1048576 } });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } },
+    });
+    finishPrompt({ stopReason: "end_turn" });
+
+    const t1ResumeParts = await collectStream(t1Resume.stream);
+    const t1ResumeFinish = t1ResumeParts.find((p) => p.type === "finish");
+    expect(t1ResumeFinish?.type).toBe("finish");
+    if (t1ResumeFinish?.type === "finish") {
+      expect(t1ResumeFinish.finishReason.unified).toBe("stop");
+      expect(t1ResumeFinish.usage.inputTokens.total).toBe(10827);
+    }
+
+    // Turn 2 (continuing session): tool call arrives before any new usage_update -> retains 10827 instead of 0.
+    const t2 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Next" }] }],
+    });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-usage-2",
+        name: "mcp_opencode-tools_read",
+        rawInput: { path: "README.md" },
+      },
+    });
+    const t2Parts = await collectStream(t2.stream);
+    const t2Finish = t2Parts.find((p) => p.type === "finish");
+    expect(t2Finish?.type).toBe("finish");
+    if (t2Finish?.type === "finish") {
+      expect(t2Finish.finishReason.unified).toBe("tool-calls");
+      expect(t2Finish.usage.inputTokens.total).toBe(10827);
+    }
+
+    await model.cancelSession("sess-usage", "done");
+  });
 });
