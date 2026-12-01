@@ -1,0 +1,119 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AgentPromptSpec, InstructionEntry } from "../types.js";
+
+export const REMINDER_PRECEDENCE_RULE =
+  "When a later reminder conflicts with earlier instructions, the most recent reminder takes precedence.";
+
+export const OPENCODE_HOST_OVERRIDE_RULE = [
+  "Host environment override (OpenCode):",
+  "- You are running inside OpenCode, not Antigravity IDE/App.",
+  "- Ignore `<artifacts>` instructions: never create artifact files or scratch scripts under `<appDataDir>/brain/`.",
+  "- Follow OpenCode's instructions over `<communication_style>` (do not force `file://` links unless asked), `<messaging>`, and `<skills>` (use OpenCode's `skill` tool).",
+  "- Use the `opencode-tools` MCP tools for all file, search, shell, and subagent operations.",
+].join("\n");
+
+const ENV_BLOCK_RE = /<env>[\s\S]*?<\/env>/gi;
+const STRIPPED_LINE_RE =
+  /^\s*(?:(?:[-*]\s*)?(?:today'?s date|current date|date|platform|os|operating system|working directory|cwd|shell|is directory a git repo)\s*:|here is some useful information about the environment you are running in\s*:)/i;
+
+export function ensureIsolatedGeminiHome(geminiHome: string): {
+  agentsDir: string;
+  pluginsDir: string;
+} {
+  const agentsDir = join(geminiHome, "config", "agents");
+  const pluginsDir = join(geminiHome, "config", "plugins");
+  mkdirSync(agentsDir, { recursive: true });
+  mkdirSync(pluginsDir, { recursive: true });
+  return { agentsDir, pluginsDir };
+}
+
+function sanitizeAgentName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || !/^[a-zA-Z0-9._-]+$/.test(trimmed) || trimmed.includes("..")) {
+    throw new Error(`Invalid agent name: ${JSON.stringify(name)}`);
+  }
+  return trimmed;
+}
+
+function yamlScalar(value: string): string {
+  return JSON.stringify(value);
+}
+
+export function writeAgentFile(geminiHome: string, spec: AgentPromptSpec): string {
+  const safeName = sanitizeAgentName(spec.name);
+  const { agentsDir } = ensureIsolatedGeminiHome(geminiHome);
+  const agentDir = join(agentsDir, safeName);
+  mkdirSync(agentDir, { recursive: true });
+
+  const frontmatter = [
+    "---",
+    `name: ${yamlScalar(safeName)}`,
+    `description: ${yamlScalar(spec.description)}`,
+  ];
+  if (spec.tools !== undefined) {
+    frontmatter.push(`tools: [${spec.tools.map(yamlScalar).join(", ")}]`);
+  }
+  frontmatter.push("---");
+
+  const body = spec.prompt.trim();
+  const parts = [body];
+  if (!body.includes(OPENCODE_HOST_OVERRIDE_RULE)) {
+    parts.push(OPENCODE_HOST_OVERRIDE_RULE);
+  }
+  if (!body.includes(REMINDER_PRECEDENCE_RULE)) {
+    parts.push(REMINDER_PRECEDENCE_RULE);
+  }
+  const content = `${frontmatter.join("\n")}\n\n${parts.join("\n\n")}\n`;
+
+  const filePath = join(agentDir, "agent.md");
+  writeFileSync(filePath, content, "utf8");
+  return filePath;
+}
+
+export function stripEnvAndDateLines(text: string): string {
+  const withoutBlocks = text.replace(ENV_BLOCK_RE, "");
+  const kept = withoutBlocks
+    .split(/\r?\n/)
+    .filter((line) => !STRIPPED_LINE_RE.test(line));
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function buildInitialContext(
+  instructions: readonly (InstructionEntry | string)[],
+): string {
+  const sections: string[] = [];
+  for (const item of instructions) {
+    const key = typeof item === "string" ? undefined : item.key;
+    const raw = typeof item === "string" ? item : item.text;
+    const cleaned = stripEnvAndDateLines(raw);
+    if (!cleaned) continue;
+    sections.push(key ? `## ${key}\n${cleaned}` : cleaned);
+  }
+  if (sections.length === 0) return "";
+  return `<session-instructions>\n${sections.join("\n\n")}\n</session-instructions>`;
+}
+
+export function diffTurnReminders(
+  prev: Record<string, string>,
+  next: Record<string, string>,
+): string | null {
+  const changes: string[] = [];
+  const nextKeys = Object.keys(next).sort();
+  for (const key of nextKeys) {
+    const nextVal = stripEnvAndDateLines(next[key] ?? "");
+    const prevVal = stripEnvAndDateLines(prev[key] ?? "");
+    if (!nextVal || nextVal === prevVal) continue;
+    changes.push(`[Updated: ${key}]\n${nextVal}`);
+  }
+
+  const prevKeys = Object.keys(prev).sort();
+  for (const key of prevKeys) {
+    if (!(key in next) && stripEnvAndDateLines(prev[key] ?? "")) {
+      changes.push(`[Removed: ${key}] Previous instruction no longer applies.`);
+    }
+  }
+
+  if (changes.length === 0) return null;
+  return `<system-reminder>\n${changes.join("\n\n")}\n</system-reminder>`;
+}

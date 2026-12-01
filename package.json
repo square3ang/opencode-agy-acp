@@ -1,0 +1,24 @@
+{
+  "name": "agy-acp-opencode-provider",
+  "version": "0.1.0",
+  "description": "External OpenCode v2.4.3 provider plugin wrapping agy acp",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "^3.0.0",
+    "@opencode/plugin": "^2.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "latest",
+    "typescript": "^5.8.0"
+  }
+}

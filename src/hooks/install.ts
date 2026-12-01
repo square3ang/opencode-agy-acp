@@ -1,0 +1,90 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const HOOK_PLUGIN_NAME = "opencode-agy-hooks";
+
+export interface InstallHooksOptions {
+  /** Override path to client.mjs (defaults to sibling client.mjs). */
+  clientPath?: string;
+  /** Node binary used to invoke client.mjs (defaults to "node"). */
+  nodeBinary?: string;
+  /** Per-hook command timeout in seconds (defaults to 10). */
+  timeoutSeconds?: number;
+}
+
+export interface InstalledHookPlugin {
+  pluginDir: string;
+  pluginJsonPath: string;
+  hooksJsonPath: string;
+  clientPath: string;
+}
+
+export function resolveHookClientPath(): string {
+  return fileURLToPath(new URL("./client.mjs", import.meta.url));
+}
+
+/**
+ * Installs `<geminiHome>/config/plugins/opencode-agy-hooks/{plugin.json,hooks.json}`
+ * pointing to `client.mjs`.
+ *
+ * Antigravity native plugin discovery requires `hooks.json` directly at `<plugin_dir>/hooks.json`
+ * alongside `<plugin_dir>/plugin.json`.
+ */
+export async function installHooksPlugin(
+  geminiHome: string,
+  options: InstallHooksOptions = {},
+): Promise<InstalledHookPlugin> {
+  const clientPath = options.clientPath ?? resolveHookClientPath();
+  const nodeBinary = options.nodeBinary ?? "node";
+  const timeout = options.timeoutSeconds ?? 10;
+
+  const pluginDir = join(geminiHome, "config", "plugins", HOOK_PLUGIN_NAME);
+  const pluginJsonPath = join(pluginDir, "plugin.json");
+  const hooksJsonPath = join(pluginDir, "hooks.json");
+
+  await mkdir(pluginDir, { recursive: true });
+
+  const command = `${nodeBinary} ${JSON.stringify(clientPath)}`;
+  const handler = {
+    type: "command",
+    command,
+    timeout,
+  };
+
+  const pluginManifest = {
+    name: HOOK_PLUGIN_NAME,
+  };
+
+  const hooksConfig = {
+    [HOOK_PLUGIN_NAME]: {
+      SessionStart: [handler],
+      PreToolUse: [
+        {
+          matcher: "*",
+          hooks: [handler],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: "*",
+          hooks: [handler],
+        },
+      ],
+      PreInvocation: [handler],
+      PostInvocation: [handler],
+    },
+  };
+
+  await Promise.all([
+    writeFile(pluginJsonPath, `${JSON.stringify(pluginManifest, null, 2)}\n`, "utf8"),
+    writeFile(hooksJsonPath, `${JSON.stringify(hooksConfig, null, 2)}\n`, "utf8"),
+  ]);
+
+  return {
+    pluginDir,
+    pluginJsonPath,
+    hooksJsonPath,
+    clientPath,
+  };
+}

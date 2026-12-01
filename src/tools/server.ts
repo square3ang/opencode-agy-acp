@@ -1,0 +1,441 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import type {
+  AcpMcpServerConfig,
+  PendingToolResult,
+  PendingToolStore,
+} from "../types.js";
+import type { WaitForResultKey } from "./pending.js";
+
+export const MCP_SERVER_NAME = "opencode-tools";
+export const MCP_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`;
+
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+}
+
+export interface McpToolServerOptions {
+  pending: PendingToolStore;
+  serverName?: string;
+  version?: string;
+  token?: string;
+  debug?: boolean;
+}
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface PendingStoreWithFallback extends PendingToolStore {
+  waitForResult(
+    key: WaitForResultKey,
+    signal?: AbortSignal,
+  ): Promise<PendingToolResult>;
+}
+
+export function parseMcpToolName(
+  name: string,
+  serverName = MCP_SERVER_NAME,
+): string | null {
+  const prefix = `mcp_${serverName}_`;
+  return name.startsWith(prefix) ? name.slice(prefix.length) : null;
+}
+
+export function parseStepIdxFromProgressToken(
+  token: unknown,
+): number | undefined {
+  if (typeof token === "number" && Number.isInteger(token) && token >= 0) {
+    return token;
+  }
+  if (typeof token !== "string") return undefined;
+  const match = /:(\d+)$/.exec(token);
+  if (!match || match[1] === undefined) return undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+export class McpToolServer {
+  private readonly pending: PendingStoreWithFallback;
+  private readonly serverName: string;
+  private readonly version: string;
+  private readonly token: string;
+  private readonly debug: boolean;
+  private readonly toolsBySession = new Map<string, McpToolDefinition[]>();
+  private lastSessionId: string | undefined;
+  private server: Server | null = null;
+  private port: number | null = null;
+
+  constructor(options: McpToolServerOptions) {
+    this.pending = options.pending as PendingStoreWithFallback;
+    this.serverName = options.serverName ?? MCP_SERVER_NAME;
+    this.version = options.version ?? "0.1.0";
+    this.token = options.token ?? randomBytes(24).toString("hex");
+    this.debug = options.debug ?? false;
+  }
+
+  setTools(sessionId: string, tools: McpToolDefinition[]): void {
+    this.toolsBySession.set(sessionId, tools);
+    this.lastSessionId = sessionId;
+  }
+
+  getTools(sessionId?: string): McpToolDefinition[] {
+    if (sessionId !== undefined) {
+      const exact = this.toolsBySession.get(sessionId);
+      if (exact) return exact;
+    }
+    if (this.lastSessionId !== undefined) {
+      const latest = this.toolsBySession.get(this.lastSessionId);
+      if (latest) return latest;
+    }
+    return [];
+  }
+
+  clearTools(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.toolsBySession.clear();
+      this.lastSessionId = undefined;
+      return;
+    }
+    this.toolsBySession.delete(sessionId);
+    if (this.lastSessionId === sessionId) {
+      const remaining = Array.from(this.toolsBySession.keys());
+      this.lastSessionId = remaining[remaining.length - 1];
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.server) return;
+    const server = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = server.address() as AddressInfo | null;
+    if (!addr || typeof addr === "string") {
+      server.close();
+      throw new Error("Failed to bind MCP HTTP server");
+    }
+    this.server = server;
+    this.port = addr.port;
+  }
+
+  async stop(): Promise<void> {
+    const server = this.server;
+    if (!server) return;
+    this.server = null;
+    this.port = null;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  getUrl(): string {
+    if (this.port === null) {
+      throw new Error("McpToolServer is not started");
+    }
+    return `http://127.0.0.1:${this.port}/mcp`;
+  }
+
+  getToken(): string {
+    return this.token;
+  }
+
+  getMcpServerConfig(): AcpMcpServerConfig {
+    return {
+      type: "http",
+      name: this.serverName,
+      url: this.getUrl(),
+      headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
+    };
+  }
+
+  private isAuthorized(req: IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    if (typeof header !== "string") return false;
+    const expected = `Bearer ${this.token}`;
+    const a = Buffer.from(header);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    if (!this.isAuthorized(req)) {
+      this.writeJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    if (req.method !== "POST") {
+      this.writeJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    let bodyText: string;
+    try {
+      bodyText = await readBody(req);
+    } catch {
+      this.writeJson(res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Failed to read request body" },
+      });
+      return;
+    }
+
+    let msg: JsonRpcRequest;
+    try {
+      msg = JSON.parse(bodyText) as JsonRpcRequest;
+    } catch {
+      this.writeJson(res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      return;
+    }
+
+    const { id, method, params } = msg;
+    if (typeof method !== "string") {
+      this.writeJson(res, 400, {
+        jsonrpc: "2.0",
+        id: id ?? null,
+        error: { code: -32600, message: "Invalid Request" },
+      });
+      return;
+    }
+
+    if (this.debug) {
+      console.error(`[mcp-tools] ${method} id=${String(id ?? "notif")}`);
+    }
+
+    switch (method) {
+      case "server/discover": {
+        this.writeJson(res, 200, {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: {
+            name: this.serverName,
+            version: this.version,
+            capabilities: { tools: { listChanged: true } },
+          },
+        });
+        return;
+      }
+
+      case "initialize": {
+        const protocolVersion =
+          typeof params?.protocolVersion === "string"
+            ? params.protocolVersion
+            : "2024-11-05";
+        this.writeJson(res, 200, {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: {
+            protocolVersion,
+            capabilities: { tools: { listChanged: true } },
+            serverInfo: { name: this.serverName, version: this.version },
+          },
+        });
+        return;
+      }
+
+      case "notifications/initialized":
+      case "notifications/roots/list_changed": {
+        if (id === undefined) {
+          res.writeHead(202);
+          res.end();
+        } else {
+          this.writeJson(res, 200, { jsonrpc: "2.0", id, result: {} });
+        }
+        return;
+      }
+
+      case "ping": {
+        this.writeJson(res, 200, { jsonrpc: "2.0", id: id ?? null, result: {} });
+        return;
+      }
+
+      case "tools/list": {
+        const meta = extractMeta(params);
+        const conversationId =
+          typeof meta?.["antigravity.google/conversation_id"] === "string"
+            ? meta["antigravity.google/conversation_id"]
+            : undefined;
+        const tools = this.getTools(conversationId).map((tool) => ({
+          name: tool.name,
+          description: tool.description ?? "",
+          inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+          annotations: {
+            readOnlyHint: false,
+            ...tool.annotations,
+          },
+        }));
+        this.writeJson(res, 200, {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: { tools },
+        });
+        return;
+      }
+
+      case "tools/call": {
+        await this.handleToolsCall(req, res, id ?? null, params ?? {});
+        return;
+      }
+
+      default: {
+        if (id === undefined && method.startsWith("notifications/")) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        this.writeJson(res, 200, {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
+      }
+    }
+  }
+
+  private async handleToolsCall(
+    req: IncomingMessage,
+    res: ServerResponse,
+    id: string | number | null,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const toolName = typeof params.name === "string" ? params.name : "";
+    const args = isRecord(params.arguments) ? params.arguments : {};
+    const meta = extractMeta(params);
+    const conversationId =
+      typeof meta?.["antigravity.google/conversation_id"] === "string"
+        ? meta["antigravity.google/conversation_id"]
+        : undefined;
+    const stepIdx = parseStepIdxFromProgressToken(meta?.progressToken);
+
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort(new Error("MCP client disconnected"));
+      }
+    };
+    req.on("close", onClose);
+
+    try {
+      const result = await this.pending.waitForResult(
+        {
+          conversationId,
+          stepIdx,
+          toolName,
+          args,
+        },
+        abortController.signal,
+      );
+      if (res.writableEnded) return;
+      this.writeJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: formatMcpToolResult(result),
+      });
+    } catch (err) {
+      if (res.writableEnded || abortController.signal.aborted) return;
+      const message = err instanceof Error ? err.message : String(err);
+      this.writeJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: message }],
+          isError: true,
+        },
+      });
+    } finally {
+      req.off("close", onClose);
+    }
+  }
+
+  private writeJson(
+    res: ServerResponse,
+    status: number,
+    payload: unknown,
+  ): void {
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+    });
+    res.end(body);
+  }
+}
+
+function formatMcpToolResult(result: PendingToolResult): {
+  content: Array<Record<string, unknown>>;
+  isError: boolean;
+} {
+  const { output, isError } = result;
+  if (typeof output === "string") {
+    return {
+      content: [{ type: "text", text: output }],
+      isError: Boolean(isError),
+    };
+  }
+  if (isRecord(output) && Array.isArray(output.content)) {
+    return {
+      content: output.content as Array<Record<string, unknown>>,
+      isError: Boolean(isError ?? output.isError),
+    };
+  }
+  return {
+    content: [{ type: "text", text: JSON.stringify(output ?? null) }],
+    isError: Boolean(isError),
+  };
+}
+
+function extractMeta(
+  params: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!params) return undefined;
+  return isRecord(params._meta) ? params._meta : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}

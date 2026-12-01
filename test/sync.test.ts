@@ -1,0 +1,238 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SyncStore,
+  classifySync,
+  createSyncStore,
+  fingerprintHistory,
+  hashMessage,
+} from "../src/sync/index.js";
+import type { SyncMessage, SyncState } from "../src/types.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "agy-sync-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makePrevState(
+  messages: readonly SyncMessage[],
+  overrides: Partial<SyncState> = {},
+): SyncState {
+  const { fingerprint, messageHashes } = fingerprintHistory(messages);
+  return {
+    opencodeSessionId: "oc-1",
+    agySessionId: "agy-1",
+    fingerprint,
+    messageHashes,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+describe("fingerprintHistory & hashMessage", () => {
+  test("produces stable hashes regardless of object key order or undefined properties", () => {
+    const m1: SyncMessage = {
+      role: "assistant",
+      content: { b: 2, a: 1, nested: { z: true, y: "ok", skip: undefined } },
+    };
+    const m2: SyncMessage = {
+      role: "assistant",
+      content: { nested: { y: "ok", z: true }, a: 1, b: 2 },
+    };
+
+    expect(hashMessage(m1)).toBe(hashMessage(m2));
+    expect(fingerprintHistory([m1]).fingerprint).toBe(fingerprintHistory([m2]).fingerprint);
+  });
+
+  test("changes hash when role, content, or order changes", () => {
+    const a: SyncMessage = { role: "user", content: "hello" };
+    const b: SyncMessage = { role: "assistant", content: "hello" };
+    const c: SyncMessage = { role: "user", content: "world" };
+
+    expect(hashMessage(a)).not.toBe(hashMessage(b));
+    expect(hashMessage(a)).not.toBe(hashMessage(c));
+    expect(fingerprintHistory([a, c]).fingerprint).not.toBe(
+      fingerprintHistory([c, a]).fingerprint,
+    );
+  });
+});
+
+describe("classifySync", () => {
+  const base: SyncMessage[] = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+  ];
+
+  test("returns fresh when prev is missing, empty, or next is empty", () => {
+    expect(classifySync(undefined, base).decision).toBe("fresh");
+    expect(classifySync(makePrevState([]), base).decision).toBe("fresh");
+    expect(classifySync(makePrevState(base), []).decision).toBe("fresh");
+  });
+
+  test("returns fresh after compaction truncation (<= 2 messages)", () => {
+    const longHistory: SyncMessage[] = [
+      { role: "user", content: "m1" },
+      { role: "assistant", content: "m2" },
+      { role: "user", content: "m3" },
+      { role: "assistant", content: "m4" },
+    ];
+    const compacted: SyncMessage[] = [
+      { role: "user", content: "summary of prior conversation" },
+      { role: "user", content: "next question" },
+    ];
+    const res = classifySync(makePrevState(longHistory), compacted);
+    expect(res.decision).toBe("fresh");
+    expect(res.deltaStartIndex).toBe(0);
+  });
+
+  test("returns continue for exact prefix + user, tool, or tool+user tail", () => {
+    const prev = makePrevState(base);
+
+    const nextUser = classifySync(prev, [...base, { role: "user", content: "next" }]);
+    expect(nextUser.decision).toBe("continue");
+    expect(nextUser.deltaStartIndex).toBe(2);
+
+    const nextTool = classifySync(prev, [
+      ...base,
+      { role: "tool", content: { id: "t1", output: "ok" } },
+    ]);
+    expect(nextTool.decision).toBe("continue");
+    expect(nextTool.deltaStartIndex).toBe(2);
+
+    const nextMultiToolUser = classifySync(prev, [
+      ...base,
+      { role: "tool", content: { id: "t1", output: "1" } },
+      { role: "tool", content: { id: "t2", output: "2" } },
+      { role: "user", content: "follow up" },
+    ]);
+    expect(nextMultiToolUser.decision).toBe("continue");
+    expect(nextMultiToolUser.deltaStartIndex).toBe(2);
+
+    const identical = classifySync(prev, base);
+    expect(identical.decision).toBe("continue");
+    expect(identical.deltaStartIndex).toBe(2);
+  });
+
+  test("returns catch-up for small multi-turn append within catchUpLimit", () => {
+    const prev = makePrevState(base);
+    const next: SyncMessage[] = [
+      ...base,
+      { role: "user", content: "q2" },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: "q3" },
+    ];
+    const res = classifySync(prev, next);
+    expect(res.decision).toBe("catch-up");
+    expect(res.deltaStartIndex).toBe(2);
+  });
+
+  test("returns changed when append exceeds catchUpLimit, prefix diverges, or agent switches", () => {
+    const prev = makePrevState(base, { agent: "build" });
+
+    const tooMany: SyncMessage[] = [
+      ...base,
+      { role: "user", content: "u1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: "a2" },
+    ];
+    expect(classifySync(prev, tooMany, { catchUpLimit: 2 }).decision).toBe("changed");
+
+    const edited: SyncMessage[] = [
+      { role: "user", content: "EDITED" },
+      { role: "assistant", content: "hello" },
+      { role: "user", content: "next" },
+    ];
+    expect(classifySync(prev, edited).decision).toBe("changed");
+
+    const switchedAgent = classifySync(prev, [...base, { role: "user", content: "next" }], {
+      agent: "plan",
+    });
+    expect(switchedAgent.decision).toBe("changed");
+    expect(switchedAgent.deltaStartIndex).toBe(0);
+
+    // Minor truncation (> 2 messages remaining) is treated as divergence, not compaction.
+    const longPrev = makePrevState([
+      { role: "user", content: "1" },
+      { role: "assistant", content: "2" },
+      { role: "user", content: "3" },
+      { role: "assistant", content: "4" },
+    ]);
+    const truncated = [
+      { role: "user", content: "1" },
+      { role: "assistant", content: "2" },
+      { role: "user", content: "3" },
+    ];
+    expect(classifySync(longPrev, truncated).decision).toBe("changed");
+  });
+});
+
+describe("SyncStore persistence & subagent cleanup", () => {
+  test("persists session map to disk and recovers on restart", () => {
+    const dir = makeTempDir();
+    const storePath = join(dir, "state", "sync-map.json");
+    const store1 = createSyncStore(storePath);
+
+    const state = makePrevState([{ role: "user", content: "hello" }], {
+      opencodeSessionId: "oc-main",
+      agySessionId: "agy-main",
+      agent: "build",
+    });
+    store1.set(state);
+
+    // Re-open in a fresh SyncStore instance simulating process restart.
+    const store2 = new SyncStore(storePath);
+    const recovered = store2.get("oc-main");
+    expect(recovered).toEqual(state);
+    expect(store2.list()).toHaveLength(1);
+  });
+
+  test("starts clean if persisted JSON is corrupted", () => {
+    const dir = makeTempDir();
+    const storePath = join(dir, "corrupt.json");
+    writeFileSync(storePath, "{not valid json", "utf8");
+
+    const store = new SyncStore(storePath);
+    expect(store.list()).toEqual([]);
+  });
+
+  test("releaseSubagent removes subagent entry and persists deletion", () => {
+    const dir = makeTempDir();
+    const storePath = join(dir, "sync.json");
+    const store = new SyncStore(storePath);
+
+    store.set(
+      makePrevState([{ role: "user", content: "main" }], {
+        opencodeSessionId: "main-1",
+        agySessionId: "agy-main-1",
+      }),
+    );
+    store.set(
+      makePrevState([{ role: "user", content: "task" }], {
+        opencodeSessionId: "sub-1",
+        agySessionId: "agy-sub-1",
+      }),
+    );
+
+    expect(store.releaseSubagent("sub-1")).toBe(true);
+    expect(store.releaseSubagent("sub-1")).toBe(false);
+    expect(store.get("sub-1")).toBeUndefined();
+    expect(store.get("main-1")?.agySessionId).toBe("agy-main-1");
+
+    const reloaded = new SyncStore(storePath);
+    expect(reloaded.get("sub-1")).toBeUndefined();
+    expect(reloaded.get("main-1")?.agySessionId).toBe("agy-main-1");
+  });
+});

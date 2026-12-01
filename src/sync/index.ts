@@ -1,0 +1,185 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { SyncDecision, SyncMessage, SyncState } from "../types.js";
+
+export interface ClassifySyncOptions {
+  agent?: string;
+  catchUpLimit?: number;
+}
+
+export interface ClassifySyncResult {
+  decision: SyncDecision;
+  deltaStartIndex: number;
+  fingerprint: string;
+  messageHashes: string[];
+}
+
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalize(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const pairs: string[] = [];
+  for (const key of keys) {
+    const val = record[key];
+    if (val === undefined) continue;
+    pairs.push(`${JSON.stringify(key)}:${canonicalize(val)}`);
+  }
+  return `{${pairs.join(",")}}`;
+}
+
+function sha256(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+export function hashMessage(message: SyncMessage): string {
+  return sha256(canonicalize({ role: message.role, content: message.content }));
+}
+
+export function fingerprintHistory(messages: readonly SyncMessage[]): {
+  fingerprint: string;
+  messageHashes: string[];
+} {
+  const messageHashes = messages.map(hashMessage);
+  const fingerprint = sha256(messageHashes.join("\n"));
+  return { fingerprint, messageHashes };
+}
+
+function isContinuationTail(tail: readonly SyncMessage[]): boolean {
+  if (tail.length === 0) return true;
+  if (tail.length === 1) {
+    const role = tail[0]?.role;
+    return role === "user" || role === "tool";
+  }
+  // Multiple tool results (and optional trailing user message) count as one continuation turn.
+  for (let i = 0; i < tail.length; i++) {
+    const role = tail[i]?.role;
+    const isLast = i === tail.length - 1;
+    if (role === "tool") continue;
+    if (role === "user" && isLast) continue;
+    return false;
+  }
+  return true;
+}
+
+export function classifySync(
+  prev: SyncState | undefined,
+  nextMessages: readonly SyncMessage[],
+  options: ClassifySyncOptions = {},
+): ClassifySyncResult {
+  const { fingerprint, messageHashes } = fingerprintHistory(nextMessages);
+
+  if (!prev || prev.messageHashes.length === 0 || nextMessages.length === 0) {
+    return { decision: "fresh", deltaStartIndex: 0, fingerprint, messageHashes };
+  }
+
+  if (options.agent && prev.agent && options.agent !== prev.agent) {
+    return { decision: "changed", deltaStartIndex: 0, fingerprint, messageHashes };
+  }
+
+  const prevLen = prev.messageHashes.length;
+  if (nextMessages.length < prevLen) {
+    // A dramatically shorter history after compaction starts fresh; minor truncation is a divergence.
+    const decision: SyncDecision = nextMessages.length <= 2 ? "fresh" : "changed";
+    return { decision, deltaStartIndex: 0, fingerprint, messageHashes };
+  }
+
+  for (let i = 0; i < prevLen; i++) {
+    if (prev.messageHashes[i] !== messageHashes[i]) {
+      return { decision: "changed", deltaStartIndex: 0, fingerprint, messageHashes };
+    }
+  }
+
+  const tail = nextMessages.slice(prevLen);
+  if (isContinuationTail(tail)) {
+    return { decision: "continue", deltaStartIndex: prevLen, fingerprint, messageHashes };
+  }
+
+  const catchUpLimit = options.catchUpLimit ?? 6;
+  if (tail.length <= catchUpLimit) {
+    return { decision: "catch-up", deltaStartIndex: prevLen, fingerprint, messageHashes };
+  }
+
+  return { decision: "changed", deltaStartIndex: 0, fingerprint, messageHashes };
+}
+
+export class SyncStore {
+  private readonly entries = new Map<string, SyncState>();
+  private readonly filePath?: string;
+
+  constructor(filePath?: string) {
+    this.filePath = filePath;
+    if (filePath) {
+      this.load();
+    }
+  }
+
+  get(opencodeSessionId: string): SyncState | undefined {
+    return this.entries.get(opencodeSessionId);
+  }
+
+  set(state: SyncState): void {
+    this.entries.set(state.opencodeSessionId, {
+      ...state,
+      messageHashes: [...state.messageHashes],
+    });
+    this.persist();
+  }
+
+  delete(opencodeSessionId: string): boolean {
+    const removed = this.entries.delete(opencodeSessionId);
+    if (removed) this.persist();
+    return removed;
+  }
+
+  /** Clean up a completed subagent/task session immediately. */
+  releaseSubagent(sessionId: string): boolean {
+    return this.delete(sessionId);
+  }
+
+  list(): SyncState[] {
+    return Array.from(this.entries.values());
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.persist();
+  }
+
+  private load(): void {
+    if (!this.filePath || !existsSync(this.filePath)) return;
+    try {
+      const raw = readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(raw) as Record<string, SyncState>;
+      for (const [id, state] of Object.entries(parsed)) {
+        if (state && typeof state.agySessionId === "string" && Array.isArray(state.messageHashes)) {
+          this.entries.set(id, state);
+        }
+      }
+    } catch {
+      // Corrupt or unreadable state file starts clean; recovery falls back to fresh sessions.
+    }
+  }
+
+  private persist(): void {
+    if (!this.filePath) return;
+    const dir = dirname(this.filePath);
+    mkdirSync(dir, { recursive: true });
+    const data: Record<string, SyncState> = {};
+    for (const [id, state] of this.entries) {
+      data[id] = state;
+    }
+    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    renameSync(tmpPath, this.filePath);
+  }
+}
+
+export function createSyncStore(filePath?: string): SyncStore {
+  return new SyncStore(filePath);
+}

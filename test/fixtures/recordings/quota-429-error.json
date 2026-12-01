@@ -1,0 +1,9 @@
+{
+  "name": "quota-429-error",
+  "sessionId": "sess-quota-1",
+  "promptError": {
+    "code": 429,
+    "message": "RESOURCE_EXHAUSTED: Quota exceeded for model",
+    "data": { "statusCode": 429 }
+  }
+}

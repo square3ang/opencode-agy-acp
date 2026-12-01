@@ -1,0 +1,45 @@
+{
+  "name": "text-reasoning",
+  "sessionId": "sess-text-1",
+  "initializeResult": {
+    "protocolVersion": 1,
+    "agentInfo": { "name": "agy", "version": "1.5.21" },
+    "agentCapabilities": {
+      "loadSession": true,
+      "sessionCapabilities": {
+        "resume": true,
+        "close": true,
+        "load": true,
+        "list": true
+      }
+    }
+  },
+  "promptUpdates": [
+    {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": { "type": "text", "text": "Let me " }
+    },
+    {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": { "type": "text", "text": "think carefully." }
+    },
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "Hello " }
+    },
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "from agy!" }
+    }
+  ],
+  "promptResult": {
+    "stopReason": "end_turn",
+    "usage": {
+      "inputTokens": 120,
+      "outputTokens": 45,
+      "cachedReadTokens": 40,
+      "thoughtTokens": 15,
+      "totalTokens": 165
+    }
+  }
+}

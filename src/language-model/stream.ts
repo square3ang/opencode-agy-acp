@@ -1,0 +1,847 @@
+import type {
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3Content,
+  LanguageModelV3FinishReason,
+  LanguageModelV3GenerateResult,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+  LanguageModelV3StreamResult,
+  LanguageModelV3ToolResultOutput,
+  LanguageModelV3Usage,
+} from "@ai-sdk/provider";
+import type {
+  AcpStreamEvent,
+  AcpToolCallEvent,
+  AcpUsage,
+  PendingToolCall,
+  PendingToolStore,
+} from "../types.js";
+import type {
+  AcpPromptContent,
+  AcpRawUsage,
+  AcpSessionPromptParams,
+  AcpSessionPromptResult,
+  AcpSessionUpdateParams,
+  AcpSessionUpdatePayload,
+} from "../acp/connection.js";
+import { mapAcpError } from "./errors.js";
+
+export interface AcpStreamTransport {
+  sessionPrompt(params: AcpSessionPromptParams): Promise<AcpSessionPromptResult>;
+  sessionCancel(sessionId: string): Promise<void>;
+  onSessionUpdate(listener: (params: AcpSessionUpdateParams) => void): () => void;
+}
+
+export interface AcpRecordedEvent {
+  timestamp: number;
+  sessionId: string;
+  kind: "session_update" | "prompt_result" | "prompt_error" | "stream_event" | "cancel";
+  payload: unknown;
+}
+
+export interface AgySessionResolution {
+  transport: AcpStreamTransport;
+  sessionId: string;
+  /** True when reusing an already-warm ACP session (only send latest turn + reminder). */
+  continueSession?: boolean;
+  /** Initial session context prepended on fresh sessions. */
+  initialContext?: string;
+  /** Incremental reminder prepended on continuing turns. */
+  reminder?: string;
+  /** Optional _meta passed to session/prompt. */
+  meta?: Record<string, unknown>;
+}
+
+export interface AgyLanguageModelOptions {
+  modelId: string;
+  provider?: string;
+  geminiHome?: string;
+  /** Resolve or create the ACP transport + sessionId for a call. */
+  resolveSession: (options: LanguageModelV3CallOptions) => Promise<AgySessionResolution> | AgySessionResolution;
+  /** Pending tool store shared with HTTP MCP server + PreToolUse hook. */
+  pending?: PendingToolStore;
+  /** Prefix used by agy for OpenCode MCP tools (default: "mcp_opencode-tools_"). */
+  mcpToolPrefix?: string;
+  /** Optional callback for native (non-MCP) tool events so OpenCode UI can record them. */
+  onNativeToolEvent?: (event: AcpToolCallEvent) => void;
+  /** Optional recording hook for replay-fixture testing. */
+  onRecordEvent?: (event: AcpRecordedEvent) => void;
+  /** Timeout in ms to drain remaining ACP updates after session/cancel (default: 2000). */
+  cancelDrainTimeoutMs?: number;
+}
+
+export interface ExtractedToolResult {
+  toolCallId: string;
+  toolName: string;
+  output: unknown;
+  isError: boolean;
+}
+
+export function emptyUsage(): LanguageModelV3Usage {
+  return {
+    inputTokens: {
+      total: undefined,
+      noCache: undefined,
+      cacheRead: undefined,
+      cacheWrite: undefined,
+    },
+    outputTokens: {
+      total: undefined,
+      text: undefined,
+      reasoning: undefined,
+    },
+  };
+}
+
+export function toAcpUsage(raw?: AcpRawUsage): AcpUsage {
+  const inputTokens = raw?.inputTokens ?? 0;
+  const outputTokens = raw?.outputTokens ?? 0;
+  return {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens: raw?.cachedReadTokens,
+    reasoningTokens: raw?.thoughtTokens,
+    totalTokens: raw?.totalTokens ?? inputTokens + outputTokens,
+  };
+}
+
+export function toLanguageModelV3Usage(raw?: AcpRawUsage): LanguageModelV3Usage {
+  if (!raw) return emptyUsage();
+  const inputTotal = raw.inputTokens;
+  const cacheRead = raw.cachedReadTokens;
+  const cacheWrite = raw.cachedWriteTokens;
+  const noCache =
+    inputTotal !== undefined
+      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+      : undefined;
+
+  const outputTotal = raw.outputTokens;
+  const reasoning = raw.thoughtTokens;
+  const text =
+    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined;
+
+  return {
+    inputTokens: {
+      total: inputTotal,
+      noCache,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTotal,
+      text,
+      reasoning,
+    },
+  };
+}
+
+export function toFinishReason(stopReason?: string): LanguageModelV3FinishReason {
+  switch (stopReason) {
+    case undefined:
+    case "end_turn":
+    case "stop":
+      return { unified: "stop", raw: stopReason };
+    case "max_tokens":
+    case "length":
+      return { unified: "length", raw: stopReason };
+    case "tool_calls":
+    case "tool_use":
+      return { unified: "tool-calls", raw: stopReason };
+    case "content_filter":
+    case "safety":
+    case "refusal":
+      return { unified: "content-filter", raw: stopReason };
+    case "error":
+      return { unified: "error", raw: stopReason };
+    default:
+      return { unified: "other", raw: stopReason };
+  }
+}
+
+function unwrapToolResultOutput(output: LanguageModelV3ToolResultOutput): {
+  output: unknown;
+  isError: boolean;
+} {
+  switch (output.type) {
+    case "text":
+      return { output: output.value, isError: false };
+    case "json":
+      return { output: output.value, isError: false };
+    case "error-text":
+      return { output: output.value, isError: true };
+    case "error-json":
+      return { output: output.value, isError: true };
+    case "execution-denied":
+      return { output: output.reason ?? "Tool execution denied", isError: true };
+    case "content":
+      return { output: output.value, isError: false };
+    default:
+      return { output, isError: false };
+  }
+}
+
+export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
+  const results: ExtractedToolResult[] = [];
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i];
+    if (!msg) continue;
+    if (msg.role === "tool") {
+      const msgResults: ExtractedToolResult[] = [];
+      for (const part of msg.content) {
+        if (part.type === "tool-result") {
+          const unwrapped = unwrapToolResultOutput(part.output);
+          msgResults.push({
+            toolCallId: part.toolCallId,
+            toolName: part.toolName,
+            output: unwrapped.output,
+            isError: unwrapped.isError,
+          });
+        }
+      }
+      results.unshift(...msgResults);
+      continue;
+    }
+    break;
+  }
+  return results;
+}
+
+export function formatPromptToAcpContent(
+  prompt: LanguageModelV3Prompt,
+  opts: { initialContext?: string; reminder?: string; lastTurnOnly?: boolean } = {},
+): AcpPromptContent[] {
+  const blocks: string[] = [];
+
+  if (opts.lastTurnOnly) {
+    if (opts.reminder?.trim()) {
+      blocks.push(opts.reminder.trim());
+    }
+    for (let i = prompt.length - 1; i >= 0; i--) {
+      const msg = prompt[i];
+      if (!msg) continue;
+      if (msg.role === "user") {
+        const text = msg.content
+          .filter((p) => p.type === "text")
+          .map((p) => p.text)
+          .join("\n");
+        if (text) blocks.push(text);
+        break;
+      }
+    }
+  } else {
+    const hasInitialContext = Boolean(opts.initialContext?.trim());
+    if (hasInitialContext) {
+      blocks.push(opts.initialContext!.trim());
+    }
+    for (const msg of prompt) {
+      if (msg.role === "system") {
+        // Avoid duplicating system instructions already injected via sanitized initialContext.
+        if (!hasInitialContext && msg.content.trim()) blocks.push(msg.content.trim());
+      } else if (msg.role === "user") {
+        const text = msg.content
+          .filter((p) => p.type === "text")
+          .map((p) => p.text)
+          .join("\n");
+        if (text) blocks.push(text);
+      } else if (msg.role === "assistant") {
+        const text = msg.content
+          .filter((p) => p.type === "text")
+          .map((p) => p.text)
+          .join("\n");
+        if (text) blocks.push(`[Assistant]\n${text}`);
+      }
+    }
+    if (opts.reminder?.trim()) {
+      blocks.push(opts.reminder.trim());
+    }
+  }
+
+  const combined = blocks.join("\n\n").trim();
+  return [{ type: "text", text: combined }];
+}
+
+function extractChunkText(update: AcpSessionUpdatePayload): string {
+  if (typeof update.text === "string") return update.text;
+  if (typeof update.content === "string") return update.content;
+  if (update.content && typeof update.content === "object" && typeof update.content.text === "string") {
+    return update.content.text;
+  }
+  return "";
+}
+
+interface ActiveTurn {
+  sessionId: string;
+  transport: AcpStreamTransport;
+  unsubscribe: () => void;
+  promptPromise: Promise<AcpSessionPromptResult>;
+  promptSettled: boolean;
+  promptResult?: AcpSessionPromptResult;
+  promptError?: unknown;
+  controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> | null;
+  suspendedForToolCall: boolean;
+  bufferedUpdates: AcpSessionUpdatePayload[];
+  bufferedInterceptedTools: AcpToolCallEvent[];
+  emittedToolCalls: Set<string>;
+  openBlock: { kind: "text" | "reasoning"; id: string } | null;
+  blockSeq: number;
+  cancelling: boolean;
+  cleanupAbort: (() => void) | null;
+}
+
+export class AgyLanguageModel implements LanguageModelV3 {
+  readonly specificationVersion = "v3" as const;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly supportedUrls: Record<string, RegExp[]> = {};
+
+  private readonly opts: AgyLanguageModelOptions;
+  private readonly mcpToolPrefix: string;
+  private readonly cancelDrainTimeoutMs: number;
+  private readonly activeTurns = new Map<string, ActiveTurn>();
+
+  constructor(options: AgyLanguageModelOptions) {
+    this.opts = options;
+    this.modelId = options.modelId;
+    this.provider = options.provider ?? "agy-acp";
+    this.mcpToolPrefix = options.mcpToolPrefix ?? "mcp_opencode-tools_";
+    this.cancelDrainTimeoutMs = options.cancelDrainTimeoutMs ?? 2000;
+  }
+
+  /**
+   * Called by PendingToolStore / PreToolUse hook when an MCP tool call is intercepted.
+   * Emits the tool-call part and suspends the current stream with finishReason "tool-calls".
+   */
+  notifyInterceptedToolCall(call: PendingToolCall | AcpToolCallEvent): void {
+    const sessionId = call.conversationId;
+    const turn = sessionId
+      ? this.activeTurns.get(sessionId)
+      : this.activeTurns.size === 1
+        ? Array.from(this.activeTurns.values())[0]
+        : undefined;
+    if (!turn) return;
+
+    const normalized: AcpToolCallEvent = {
+      toolCallId: call.toolCallId,
+      toolName: this.stripMcpPrefix(call.toolName),
+      args: call.args ?? {},
+      conversationId: call.conversationId ?? turn.sessionId,
+      stepIdx: call.stepIdx,
+      status: "pending",
+    };
+
+    if (turn.controller && !turn.suspendedForToolCall) {
+      this.emitInterceptedToolCall(turn, normalized);
+    } else {
+      turn.bufferedInterceptedTools.push(normalized);
+    }
+  }
+
+  async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const resolved = await this.opts.resolveSession(options);
+    const { transport, sessionId } = resolved;
+    const toolResults = extractToolResults(options.prompt);
+    const existingTurn = this.activeTurns.get(sessionId);
+
+    const isResumingTurn = Boolean(existingTurn && existingTurn.suspendedForToolCall && toolResults.length > 0);
+
+    let turn: ActiveTurn;
+    if (isResumingTurn && existingTurn) {
+      turn = existingTurn;
+      turn.suspendedForToolCall = false;
+      for (const tr of toolResults) {
+        this.opts.pending?.resolve({
+          toolCallId: tr.toolCallId,
+          output: tr.output,
+          isError: tr.isError,
+        });
+      }
+    } else {
+      if (existingTurn) {
+        await this.cancelTurn(existingTurn, "superseded");
+      }
+      turn = this.startNewTurn(transport, sessionId, options, resolved);
+    }
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        turn.controller = controller;
+        controller.enqueue({ type: "stream-start", warnings: [] });
+
+        if (options.abortSignal) {
+          if (options.abortSignal.aborted) {
+            void this.handleAbort(turn);
+            return;
+          }
+          const signal = options.abortSignal;
+          const onAbort = () => {
+            void this.handleAbort(turn);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          turn.cleanupAbort = () => {
+            signal.removeEventListener("abort", onAbort);
+          };
+        }
+
+        // Flush any buffered updates or intercepted tool calls that arrived while detached.
+        while (turn.bufferedUpdates.length > 0 && turn.controller && !turn.suspendedForToolCall) {
+          const next = turn.bufferedUpdates.shift();
+          if (next) this.processUpdate(turn, next);
+        }
+        while (turn.bufferedInterceptedTools.length > 0 && turn.controller && !turn.suspendedForToolCall) {
+          const nextTool = turn.bufferedInterceptedTools.shift();
+          if (nextTool) this.emitInterceptedToolCall(turn, nextTool);
+        }
+
+        if (turn.promptSettled && turn.controller && !turn.suspendedForToolCall) {
+          this.finalizeTurn(turn);
+        }
+      },
+      cancel: async () => {
+        if (!turn.suspendedForToolCall && !turn.promptSettled) {
+          await this.cancelTurn(turn, "stream cancelled");
+        }
+      },
+    });
+
+    return { stream };
+  }
+
+  async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
+    const { stream } = await this.doStream(options);
+    const reader = stream.getReader();
+
+    const content: LanguageModelV3Content[] = [];
+    const textBuffers = new Map<string, string>();
+    const reasoningBuffers = new Map<string, string>();
+    let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: undefined };
+    let usage: LanguageModelV3Usage = emptyUsage();
+    let warnings: LanguageModelV3GenerateResult["warnings"] = [];
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        switch (value.type) {
+          case "stream-start":
+            warnings = value.warnings;
+            break;
+          case "text-start":
+            textBuffers.set(value.id, "");
+            break;
+          case "text-delta":
+            textBuffers.set(value.id, (textBuffers.get(value.id) ?? "") + value.delta);
+            break;
+          case "text-end": {
+            const text = textBuffers.get(value.id) ?? "";
+            textBuffers.delete(value.id);
+            if (text) content.push({ type: "text", text });
+            break;
+          }
+          case "reasoning-start":
+            reasoningBuffers.set(value.id, "");
+            break;
+          case "reasoning-delta":
+            reasoningBuffers.set(value.id, (reasoningBuffers.get(value.id) ?? "") + value.delta);
+            break;
+          case "reasoning-end": {
+            const text = reasoningBuffers.get(value.id) ?? "";
+            reasoningBuffers.delete(value.id);
+            if (text) content.push({ type: "reasoning", text });
+            break;
+          }
+          case "tool-call":
+            content.push(value);
+            break;
+          case "finish":
+            finishReason = value.finishReason;
+            usage = value.usage;
+            break;
+          case "error":
+            throw value.error;
+          default:
+            break;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return {
+      content,
+      finishReason,
+      usage,
+      warnings,
+    };
+  }
+
+  private startNewTurn(
+    transport: AcpStreamTransport,
+    sessionId: string,
+    options: LanguageModelV3CallOptions,
+    resolved: AgySessionResolution,
+  ): ActiveTurn {
+    const promptContent = formatPromptToAcpContent(options.prompt, {
+      initialContext: resolved.initialContext,
+      reminder: resolved.reminder,
+      lastTurnOnly: resolved.continueSession,
+    });
+
+    const turn: ActiveTurn = {
+      sessionId,
+      transport,
+      unsubscribe: () => {},
+      promptPromise: Promise.resolve({}),
+      promptSettled: false,
+      controller: null,
+      suspendedForToolCall: false,
+      bufferedUpdates: [],
+      bufferedInterceptedTools: [],
+      emittedToolCalls: new Set<string>(),
+      openBlock: null,
+      blockSeq: 0,
+      cancelling: false,
+      cleanupAbort: null,
+    };
+
+    turn.unsubscribe = transport.onSessionUpdate((params) => {
+      if (params.sessionId !== sessionId) return;
+      this.record(sessionId, "session_update", params);
+      if (turn.cancelling) return;
+      if (turn.controller && !turn.suspendedForToolCall) {
+        this.processUpdate(turn, params.update);
+      } else {
+        turn.bufferedUpdates.push(params.update);
+      }
+    });
+
+    turn.promptPromise = transport
+      .sessionPrompt({
+        sessionId,
+        prompt: promptContent,
+        _meta: resolved.meta,
+      })
+      .then(
+        (result) => {
+          turn.promptSettled = true;
+          turn.promptResult = result;
+          this.record(sessionId, "prompt_result", result);
+          if (turn.controller && !turn.suspendedForToolCall && !turn.cancelling) {
+            this.finalizeTurn(turn);
+          }
+          return result;
+        },
+        (error) => {
+          turn.promptSettled = true;
+          turn.promptError = error;
+          this.record(sessionId, "prompt_error", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          if (turn.controller && !turn.suspendedForToolCall && !turn.cancelling) {
+            this.finalizeTurn(turn);
+          }
+          return {};
+        },
+      );
+
+    this.activeTurns.set(sessionId, turn);
+    return turn;
+  }
+
+  private processUpdate(turn: ActiveTurn, update: AcpSessionUpdatePayload): void {
+    const kind = update.sessionUpdate ?? update.type;
+    switch (kind) {
+      case "agent_message_chunk": {
+        const delta = extractChunkText(update);
+        if (!delta) return;
+        this.emitTextDelta(turn, delta);
+        break;
+      }
+      case "agent_thought_chunk": {
+        const delta = extractChunkText(update);
+        if (!delta) return;
+        this.emitReasoningDelta(turn, delta);
+        break;
+      }
+      case "tool_call": {
+        const rawName = update.name ?? update.title ?? "";
+        const toolCallId = update.toolCallId ?? `tc_${++turn.blockSeq}`;
+        const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+        const lazyToolName =
+          rawName === "call_mcp_tool" &&
+          args.ServerName === this.mcpToolPrefix.replace(/^mcp_/, "").replace(/_$/, "") &&
+          typeof args.ToolName === "string"
+            ? args.ToolName
+            : null;
+        if (this.isMcpTool(rawName) || lazyToolName !== null) {
+          const strippedName = lazyToolName ?? this.stripMcpPrefix(rawName);
+          let unwrappedArgs: Record<string, unknown> = args;
+          if (lazyToolName !== null) {
+            const rawInner = args.Arguments;
+            if (rawInner && typeof rawInner === "object" && !Array.isArray(rawInner)) {
+              unwrappedArgs = rawInner as Record<string, unknown>;
+            } else if (typeof rawInner === "string") {
+              try {
+                const parsed = JSON.parse(rawInner);
+                unwrappedArgs =
+                  parsed && typeof parsed === "object" && !Array.isArray(parsed)
+                    ? (parsed as Record<string, unknown>)
+                    : {};
+              } catch {
+                unwrappedArgs = {};
+              }
+            } else {
+              unwrappedArgs = {};
+            }
+          }
+          // Register in PendingToolStore so HTTP MCP tools/call binds to this exact toolCallId
+          // even if PreToolUse did not arrive first.
+          this.opts.pending?.before({
+            toolCallId,
+            toolName: strippedName,
+            args: unwrappedArgs,
+            conversationId: turn.sessionId,
+          });
+          this.emitInterceptedToolCall(turn, {
+            toolCallId,
+            toolName: strippedName,
+            args: unwrappedArgs,
+            conversationId: turn.sessionId,
+            status: "pending",
+          });
+        } else {
+          const ev: AcpToolCallEvent = {
+            toolCallId,
+            toolName: rawName,
+            args,
+            conversationId: turn.sessionId,
+            status: (update.status as AcpToolCallEvent["status"]) ?? "in_progress",
+          };
+          this.recordStreamEvent(turn.sessionId, { type: "tool-call", call: ev });
+          this.opts.onNativeToolEvent?.(ev);
+        }
+        break;
+      }
+      case "tool_call_update": {
+        const rawName = update.name ?? update.title ?? "";
+        if (!this.isMcpTool(rawName)) {
+          const ev: AcpToolCallEvent = {
+            toolCallId: update.toolCallId ?? "",
+            toolName: rawName,
+            args: (update.args ?? update.rawInput ?? {}) as Record<string, unknown>,
+            conversationId: turn.sessionId,
+            status: (update.status as AcpToolCallEvent["status"]) ?? "completed",
+            result: update.rawOutput ?? update.content,
+            isError: update.isError,
+          };
+          this.recordStreamEvent(turn.sessionId, { type: "tool-call-update", call: ev });
+          this.opts.onNativeToolEvent?.(ev);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private emitTextDelta(turn: ActiveTurn, delta: string): void {
+    const controller = turn.controller;
+    if (!controller) return;
+    if (turn.openBlock?.kind !== "text") {
+      this.closeOpenBlock(turn);
+      const id = `text-${++turn.blockSeq}`;
+      turn.openBlock = { kind: "text", id };
+      controller.enqueue({ type: "text-start", id });
+    }
+    this.recordStreamEvent(turn.sessionId, { type: "text-delta", delta });
+    controller.enqueue({ type: "text-delta", id: turn.openBlock.id, delta });
+  }
+
+  private emitReasoningDelta(turn: ActiveTurn, delta: string): void {
+    const controller = turn.controller;
+    if (!controller) return;
+    if (turn.openBlock?.kind !== "reasoning") {
+      this.closeOpenBlock(turn);
+      const id = `reasoning-${++turn.blockSeq}`;
+      turn.openBlock = { kind: "reasoning", id };
+      controller.enqueue({ type: "reasoning-start", id });
+    }
+    this.recordStreamEvent(turn.sessionId, { type: "reasoning-delta", delta });
+    controller.enqueue({ type: "reasoning-delta", id: turn.openBlock.id, delta });
+  }
+
+  private closeOpenBlock(turn: ActiveTurn): void {
+    const controller = turn.controller;
+    if (!controller || !turn.openBlock) return;
+    if (turn.openBlock.kind === "text") {
+      controller.enqueue({ type: "text-end", id: turn.openBlock.id });
+    } else {
+      controller.enqueue({ type: "reasoning-end", id: turn.openBlock.id });
+    }
+    turn.openBlock = null;
+  }
+
+  private emitInterceptedToolCall(turn: ActiveTurn, call: AcpToolCallEvent): void {
+    if (turn.emittedToolCalls.has(call.toolCallId)) return;
+    const controller = turn.controller;
+    if (!controller) return;
+
+    turn.emittedToolCalls.add(call.toolCallId);
+    this.closeOpenBlock(turn);
+
+    this.recordStreamEvent(turn.sessionId, { type: "tool-call", call });
+    controller.enqueue({
+      type: "tool-call",
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      input: JSON.stringify(call.args ?? {}),
+    });
+
+    const finishReason: LanguageModelV3FinishReason = {
+      unified: "tool-calls",
+      raw: "tool_calls",
+    };
+    this.recordStreamEvent(turn.sessionId, { type: "finish", finishReason });
+    controller.enqueue({
+      type: "finish",
+      finishReason,
+      usage: emptyUsage(),
+    });
+
+    turn.suspendedForToolCall = true;
+    turn.cleanupAbort?.();
+    turn.cleanupAbort = null;
+    turn.controller = null;
+    try {
+      controller.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  private finalizeTurn(turn: ActiveTurn): void {
+    const controller = turn.controller;
+    turn.cleanupAbort?.();
+    turn.cleanupAbort = null;
+    if (controller) {
+      this.closeOpenBlock(turn);
+    }
+    turn.controller = null;
+    turn.unsubscribe();
+    this.activeTurns.delete(turn.sessionId);
+
+    if (!controller) return;
+
+    if (turn.promptError) {
+      const mapped = mapAcpError(turn.promptError, { geminiHome: this.opts.geminiHome });
+      this.recordStreamEvent(turn.sessionId, {
+        type: "error",
+        message: mapped.message,
+      });
+      controller.enqueue({ type: "error", error: mapped });
+      try {
+        controller.close();
+      } catch {
+        // already closed
+      }
+      return;
+    }
+
+    const usage = toLanguageModelV3Usage(turn.promptResult?.usage);
+    const finishReason = toFinishReason(turn.promptResult?.stopReason);
+    if (turn.promptResult?.usage) {
+      this.recordStreamEvent(turn.sessionId, {
+        type: "usage",
+        usage: toAcpUsage(turn.promptResult.usage),
+      });
+    }
+    this.recordStreamEvent(turn.sessionId, {
+      type: "finish",
+      finishReason,
+      usage: turn.promptResult?.usage ? toAcpUsage(turn.promptResult.usage) : undefined,
+    });
+    controller.enqueue({
+      type: "finish",
+      finishReason,
+      usage,
+    });
+    try {
+      controller.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  private async handleAbort(turn: ActiveTurn): Promise<void> {
+    const controller = turn.controller;
+    turn.controller = null;
+    await this.cancelTurn(turn, "cancelled");
+    if (controller) {
+      const abortErr = new Error("ACP stream cancelled");
+      abortErr.name = "AbortError";
+      try {
+        controller.enqueue({ type: "error", error: abortErr });
+        controller.close();
+      } catch {
+        // stream already closed
+      }
+    }
+  }
+
+  /**
+   * Enforces strict cancellation order:
+   * 1. session/cancel
+   * 2. drain remaining ACP updates until prompt settles (bounded timeout)
+   * 3. pending.clear()
+   */
+  private async cancelTurn(turn: ActiveTurn, reason: string): Promise<void> {
+    if (turn.cancelling) return;
+    turn.cancelling = true;
+    turn.suspendedForToolCall = false;
+    this.record(turn.sessionId, "cancel", { reason });
+
+    try {
+      await turn.transport.sessionCancel(turn.sessionId);
+    } catch {
+      // ignore cancel send failure if process already exited
+    }
+
+    if (!turn.promptSettled) {
+      await Promise.race([
+        turn.promptPromise.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, this.cancelDrainTimeoutMs);
+          t.unref?.();
+        }),
+      ]);
+    }
+
+    turn.unsubscribe();
+    this.activeTurns.delete(turn.sessionId);
+    this.opts.pending?.clear(reason);
+  }
+
+  private isMcpTool(name: string): boolean {
+    return Boolean(this.mcpToolPrefix && name.startsWith(this.mcpToolPrefix));
+  }
+
+  private stripMcpPrefix(name: string): string {
+    if (this.mcpToolPrefix && name.startsWith(this.mcpToolPrefix)) {
+      return name.slice(this.mcpToolPrefix.length);
+    }
+    return name;
+  }
+
+  private record(sessionId: string, kind: AcpRecordedEvent["kind"], payload: unknown): void {
+    this.opts.onRecordEvent?.({
+      timestamp: Date.now(),
+      sessionId,
+      kind,
+      payload,
+    });
+  }
+
+  private recordStreamEvent(sessionId: string, event: AcpStreamEvent): void {
+    this.record(sessionId, "stream_event", event);
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "mcp-tool-roundtrip",
+  "sessionId": "sess-tool-1",
+  "beforeToolUpdates": [
+    {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": { "type": "text", "text": "Need to read the note." }
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "tc-mcp-1",
+      "name": "mcp_opencode-tools_read_note",
+      "args": { "path": "README.md" },
+      "status": "pending"
+    }
+  ],
+  "afterToolUpdates": [
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "The note says: hello world." }
+    }
+  ],
+  "promptResult": {
+    "stopReason": "end_turn",
+    "usage": {
+      "inputTokens": 200,
+      "outputTokens": 30,
+      "cachedReadTokens": 100,
+      "thoughtTokens": 5,
+      "totalTokens": 230
+    }
+  }
+}

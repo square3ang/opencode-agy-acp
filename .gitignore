@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.sock
+.DS_Store
+plan.md
