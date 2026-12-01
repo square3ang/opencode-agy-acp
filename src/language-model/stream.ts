@@ -114,15 +114,29 @@ export function toAcpUsage(raw?: AcpRawUsage): AcpUsage {
 
 export function toLanguageModelV3Usage(raw?: AcpRawUsage): LanguageModelV3Usage {
   if (!raw) return emptyUsage();
-  const inputTotal = raw.inputTokens;
   const cacheRead = raw.cachedReadTokens;
   const cacheWrite = raw.cachedWriteTokens;
+  const cacheSum = (cacheRead ?? 0) + (cacheWrite ?? 0);
+  const outputTotal = raw.outputTokens;
+  // agy acp reports disjoint non-cached inputTokens + cachedReadTokens + outputTokens = totalTokens.
+  const inputIsNonCached =
+    raw.inputTokens !== undefined &&
+    cacheSum > 0 &&
+    raw.totalTokens !== undefined &&
+    raw.inputTokens + cacheSum + (outputTotal ?? 0) === raw.totalTokens;
+  const inputTotal =
+    raw.inputTokens !== undefined
+      ? inputIsNonCached
+        ? raw.inputTokens + cacheSum
+        : raw.inputTokens
+      : undefined;
   const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+    raw.inputTokens !== undefined
+      ? inputIsNonCached
+        ? raw.inputTokens
+        : Math.max(0, raw.inputTokens - cacheSum)
       : undefined;
 
-  const outputTotal = raw.outputTokens;
   const reasoning = raw.thoughtTokens;
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined;
@@ -359,6 +373,7 @@ interface ActiveTurn {
   promptResult?: AcpSessionPromptResult;
   promptError?: unknown;
   latestUsage?: AcpRawUsage;
+  usageUpdateCount: number;
   controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> | null;
   suspendedForToolCall: boolean;
   bufferedUpdates: AcpSessionUpdatePayload[];
@@ -623,6 +638,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       promptPromise: Promise.resolve({}),
       promptSettled: false,
       latestUsage: resolved.continueSession ? this.lastSessionUsage.get(sessionId) : undefined,
+      usageUpdateCount: 0,
       controller: null,
       suspendedForToolCall: false,
       bufferedUpdates: [],
@@ -762,6 +778,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
     const captured = extractUsageFromUpdate(update);
     if (!captured) return;
     turn.latestUsage = captured;
+    turn.usageUpdateCount += 1;
     this.lastSessionUsage.set(turn.sessionId, captured);
   }
 
@@ -960,10 +977,16 @@ export class AgyLanguageModel implements LanguageModelV3 {
       return;
     }
 
-    const rawUsage = hasPositiveUsage(turn.promptResult?.usage)
-      ? turn.promptResult!.usage
-      : (turn.latestUsage ?? turn.promptResult?.usage);
-    if (rawUsage && !turn.latestUsage && hasPositiveUsage(rawUsage)) {
+    // promptResult.usage sums across all internal model calls in a multi-tool turn;
+    // prefer the last usage_update so OpenCode measures context occupancy, not cumulative spend.
+    const isMultiStep = turn.usageUpdateCount > 1 || turn.emittedToolCalls.size > 0;
+    const rawUsage =
+      isMultiStep && turn.latestUsage
+        ? turn.latestUsage
+        : hasPositiveUsage(turn.promptResult?.usage)
+          ? turn.promptResult!.usage
+          : (turn.latestUsage ?? turn.promptResult?.usage);
+    if (rawUsage && hasPositiveUsage(rawUsage)) {
       this.lastSessionUsage.set(turn.sessionId, rawUsage);
     }
     const usage = toLanguageModelV3Usage(rawUsage);

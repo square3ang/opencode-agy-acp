@@ -795,7 +795,8 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       expect(t1Finish.usage.outputTokens.total).toBe(0);
     }
 
-    // Resume turn 1 with tool result -> receives higher usage_update, then used:0 (ignored), then promptResult without usage.
+    // Resume turn 1 with tool result -> receives higher usage_update, then used:0 (ignored),
+    // then promptResult with inflated cumulative multi-step usage -> must emit latestUsage (10827), not 1.44M.
     const t1Resume = await model.doStream({
       prompt: [
         { role: "user", content: [{ type: "text", text: "Check file" }] },
@@ -818,7 +819,17 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       sessionId: "sess-usage",
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } },
     });
-    finishPrompt({ stopReason: "end_turn" });
+    finishPrompt({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 12000,
+        cachedReadTokens: 1441832,
+        cachedWriteTokens: 0,
+        outputTokens: 7579,
+        thoughtTokens: 9047,
+        totalTokens: 1461411,
+      },
+    });
 
     const t1ResumeParts = await collectStream(t1Resume.stream);
     const t1ResumeFinish = t1ResumeParts.find((p) => p.type === "finish");
@@ -826,10 +837,48 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     if (t1ResumeFinish?.type === "finish") {
       expect(t1ResumeFinish.finishReason.unified).toBe("stop");
       expect(t1ResumeFinish.usage.inputTokens.total).toBe(10827);
+      expect(t1ResumeFinish.usage.inputTokens.cacheRead).toBeUndefined();
     }
 
-    // Turn 2 (continuing session): tool call arrives before any new usage_update -> retains 10827 instead of 0.
-    const t2 = await model.doStream({
+    // Turn 2 (single-step continuing session): disjoint agy acp promptResult.usage preserves non-cached + cacheRead.
+    const t2Single = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Reply OK2" }] }],
+    });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 10286, size: 1048576 } });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK2" } },
+    });
+    finishPrompt({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 2135,
+        cachedReadTokens: 8138,
+        cachedWriteTokens: 0,
+        outputTokens: 13,
+        thoughtTokens: 10,
+        totalTokens: 10286,
+      },
+    });
+    const t2SingleParts = await collectStream(t2Single.stream);
+    const t2SingleFinish = t2SingleParts.find((p) => p.type === "finish");
+    expect(t2SingleFinish?.type).toBe("finish");
+    if (t2SingleFinish?.type === "finish") {
+      expect(t2SingleFinish.usage.inputTokens).toEqual({
+        total: 10273,
+        noCache: 2135,
+        cacheRead: 8138,
+        cacheWrite: 0,
+      });
+      expect(t2SingleFinish.usage.outputTokens).toEqual({
+        total: 13,
+        text: 3,
+        reasoning: 10,
+      });
+    }
+
+    // Turn 3 (continuing session): tool call arrives before any new usage_update -> retains 10273 instead of 0.
+    const t3 = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Next" }] }],
     });
     emitUpdate({
@@ -841,12 +890,12 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
         rawInput: { path: "README.md" },
       },
     });
-    const t2Parts = await collectStream(t2.stream);
-    const t2Finish = t2Parts.find((p) => p.type === "finish");
-    expect(t2Finish?.type).toBe("finish");
-    if (t2Finish?.type === "finish") {
-      expect(t2Finish.finishReason.unified).toBe("tool-calls");
-      expect(t2Finish.usage.inputTokens.total).toBe(10827);
+    const t3Parts = await collectStream(t3.stream);
+    const t3Finish = t3Parts.find((p) => p.type === "finish");
+    expect(t3Finish?.type).toBe("finish");
+    if (t3Finish?.type === "finish") {
+      expect(t3Finish.finishReason.unified).toBe("tool-calls");
+      expect(t3Finish.usage.inputTokens.total).toBe(10273);
     }
 
     await model.cancelSession("sess-usage", "done");
