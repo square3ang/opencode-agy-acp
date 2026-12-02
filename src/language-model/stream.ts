@@ -64,7 +64,11 @@ export interface AgyLanguageModelOptions {
   /** Resolve or create the ACP transport + sessionId for a call. */
   resolveSession: (options: LanguageModelV3CallOptions) => Promise<AgySessionResolution> | AgySessionResolution;
   /** Optional callback invoked when a suspended turn resumes on a tool-result turn. */
-  onResumeToolTurn?: (options: LanguageModelV3CallOptions, sessionId: string) => void;
+  onResumeToolTurn?: (
+    options: LanguageModelV3CallOptions,
+    sessionId: string,
+    trailingMessages?: string[],
+  ) => void;
   /** Pending tool store shared with HTTP MCP server + PreToolUse hook. */
   pending?: PendingToolStore;
   /** Prefix used by agy for OpenCode MCP tools (default: "mcp_opencode-tools_"). */
@@ -82,6 +86,12 @@ export interface ExtractedToolResult {
   toolName: string;
   output: unknown;
   isError: boolean;
+}
+
+export interface TrailingTurnTail {
+  toolResults: ExtractedToolResult[];
+  /** Mid-turn system/user notices appended after the trailing tool result(s). */
+  trailingMessages: string[];
 }
 
 export function emptyUsage(): LanguageModelV3Usage {
@@ -201,12 +211,24 @@ function unwrapToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
-  const results: ExtractedToolResult[] = [];
+/**
+ * Extracts tool results from the tail of a prompt even when OpenCode appends
+ * mid-turn system notices (e.g. instruction/catalog diffs) or queued user
+ * messages after the trailing `role: "tool"` message(s).
+ */
+export function extractTrailingTurnTail(prompt: LanguageModelV3Prompt): TrailingTurnTail {
+  const toolResults: ExtractedToolResult[] = [];
+  const trailingMessages: string[] = [];
+  let sawTool = false;
+
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i];
     if (!msg) continue;
+    if (msg.role === "assistant") {
+      break;
+    }
     if (msg.role === "tool") {
+      sawTool = true;
       const msgResults: ExtractedToolResult[] = [];
       for (const part of msg.content) {
         if (part.type === "tool-result") {
@@ -219,12 +241,27 @@ export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedTool
           });
         }
       }
-      results.unshift(...msgResults);
+      toolResults.unshift(...msgResults);
       continue;
     }
-    break;
+    if (!sawTool) {
+      if (msg.role === "system") {
+        const text = msg.content.trim();
+        if (text) trailingMessages.unshift(`<system-notice>\n${text}\n</system-notice>`);
+      } else if (msg.role === "user") {
+        const extracted = extractUserParts(msg.content);
+        if (extracted.text.trim()) {
+          trailingMessages.unshift(`<user-update>\n${extracted.text.trim()}\n</user-update>`);
+        }
+      }
+    }
   }
-  return results;
+
+  return sawTool ? { toolResults, trailingMessages } : { toolResults: [], trailingMessages: [] };
+}
+
+export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
+  return extractTrailingTurnTail(prompt).toolResults;
 }
 
 function toImageBase64(data: unknown): string | null {
@@ -294,16 +331,23 @@ export function formatPromptToAcpContent(
     if (opts.reminder?.trim()) {
       blocks.push(opts.reminder.trim());
     }
+    const trailingBlocks: string[] = [];
     for (let i = prompt.length - 1; i >= 0; i--) {
       const msg = prompt[i];
       if (!msg) continue;
+      if (msg.role === "assistant" || msg.role === "tool") {
+        if (trailingBlocks.length > 0 || images.length > 0) break;
+        continue;
+      }
       if (msg.role === "user") {
         const extracted = extractUserParts(msg.content);
-        if (extracted.text) blocks.push(extracted.text);
-        images.push(...extracted.images);
-        break;
+        if (extracted.text) trailingBlocks.unshift(extracted.text);
+        if (extracted.images.length > 0) images.unshift(...extracted.images);
+      } else if (msg.role === "system" && msg.content.trim()) {
+        trailingBlocks.unshift(msg.content.trim());
       }
     }
+    blocks.push(...trailingBlocks);
   } else {
     const hasInitialContext = Boolean(opts.initialContext?.trim());
     if (hasInitialContext) {
@@ -318,11 +362,28 @@ export function formatPromptToAcpContent(
         if (extracted.text) blocks.push(extracted.text);
         images.push(...extracted.images);
       } else if (msg.role === "assistant") {
-        const text = msg.content
-          .filter((p) => p.type === "text")
-          .map((p) => p.text)
-          .join("\n");
-        if (text) blocks.push(`[Assistant]\n${text}`);
+        const parts: string[] = [];
+        for (const p of msg.content) {
+          if (p.type === "text" && p.text) parts.push(p.text);
+          else if (p.type === "tool-call") {
+            const inputStr = typeof p.input === "string" ? p.input : JSON.stringify(p.input ?? {});
+            parts.push(`[Tool call: ${p.toolName}(${inputStr.slice(0, 300)})]`);
+          }
+        }
+        if (parts.length > 0) blocks.push(`[Assistant]\n${parts.join("\n")}`);
+      } else if (msg.role === "tool") {
+        const parts: string[] = [];
+        for (const p of msg.content) {
+          if (p.type === "tool-result") {
+            const unwrapped = unwrapToolResultOutput(p.output);
+            const raw =
+              typeof unwrapped.output === "string"
+                ? unwrapped.output
+                : JSON.stringify(unwrapped.output ?? "");
+            parts.push(`[Tool result: ${p.toolName}] ${raw.slice(0, 1000)}`);
+          }
+        }
+        if (parts.length > 0) blocks.push(parts.join("\n"));
       }
     }
     if (opts.reminder?.trim()) {
@@ -379,6 +440,7 @@ interface ActiveTurn {
   bufferedUpdates: AcpSessionUpdatePayload[];
   bufferedInterceptedTools: AcpToolCallEvent[];
   emittedToolCalls: Set<string>;
+  injectedTrailingMessages: Set<string>;
   openBlock: { kind: "text" | "reasoning"; id: string } | null;
   blockSeq: number;
   cancelling: boolean;
@@ -463,8 +525,19 @@ export class AgyLanguageModel implements LanguageModelV3 {
     return undefined;
   }
 
+  private collectUnseenTrailingMessages(turn: ActiveTurn, messages: readonly string[]): string[] {
+    const unseen: string[] = [];
+    for (const msg of messages) {
+      if (!turn.injectedTrailingMessages.has(msg)) {
+        turn.injectedTrailingMessages.add(msg);
+        unseen.push(msg);
+      }
+    }
+    return unseen;
+  }
+
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
-    const toolResults = extractToolResults(options.prompt);
+    const { toolResults, trailingMessages } = extractTrailingTurnTail(options.prompt);
     const matchedTurn =
       toolResults.length > 0 ? this.findSuspendedTurnForToolResults(toolResults) : undefined;
 
@@ -472,7 +545,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
     if (matchedTurn) {
       turn = matchedTurn;
       turn.suspendedForToolCall = false;
-      this.opts.onResumeToolTurn?.(options, turn.sessionId);
+      const unseenTrailing = this.collectUnseenTrailingMessages(turn, trailingMessages);
+      this.opts.onResumeToolTurn?.(options, turn.sessionId, unseenTrailing);
       for (const tr of toolResults) {
         this.opts.pending?.resolve({
           toolCallId: tr.toolCallId,
@@ -491,7 +565,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
       if (isResumingTurn && existingTurn) {
         turn = existingTurn;
         turn.suspendedForToolCall = false;
-        this.opts.onResumeToolTurn?.(options, turn.sessionId);
+        const unseenTrailing = this.collectUnseenTrailingMessages(turn, trailingMessages);
+        this.opts.onResumeToolTurn?.(options, turn.sessionId, unseenTrailing);
         for (const tr of toolResults) {
           this.opts.pending?.resolve({
             toolCallId: tr.toolCallId,
@@ -644,6 +719,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       bufferedUpdates: [],
       bufferedInterceptedTools: [],
       emittedToolCalls: new Set<string>(),
+      injectedTrailingMessages: new Set<string>(),
       openBlock: null,
       blockSeq: 0,
       cancelling: false,

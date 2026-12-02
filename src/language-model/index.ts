@@ -9,6 +9,7 @@ export {
   AgyLanguageModel,
   emptyUsage,
   extractToolResults,
+  extractTrailingTurnTail,
   formatPromptToAcpContent,
   toAcpUsage,
   toFinishReason,
@@ -18,4 +19,5 @@ export {
   type AgyLanguageModelOptions,
   type AgySessionResolution,
   type ExtractedToolResult,
+  type TrailingTurnTail,
 } from "./stream.js";

@@ -60,10 +60,29 @@ export function resolveMcpProxyPath(): string {
   return fileURLToPath(new URL("./mcp-proxy.mjs", import.meta.url));
 }
 
+export const DEFAULT_EAGER_MCP_TOOLS = [
+  "read",
+  "edit",
+  "write",
+  "patch",
+  "shell",
+  "grep",
+  "glob",
+  "todo",
+  "question",
+  "subagent",
+  "skill",
+  "webfetch",
+  "websearch",
+  "execute",
+] as const;
+
 export interface InstallMcpConfigOptions {
   proxyPath?: string;
   nodeBinary?: string;
   serverName?: string;
+  /** Tool names marked eager so agy exposes full JSON schemas instead of lazy call_mcp_tool. */
+  eagerTools?: readonly string[];
 }
 
 /**
@@ -80,14 +99,23 @@ export function installMcpConfig(
   const nodeBinary = options.nodeBinary ?? "node";
   const serverName = options.serverName ?? MCP_SERVER_NAME;
   const configPath = join(geminiHome, "config", "mcp_config.json");
+  const eagerList = options.eagerTools ?? DEFAULT_EAGER_MCP_TOOLS;
+  const toolsConfig: Record<string, { eager: true }> = {};
+  for (const name of [...new Set(eagerList)].sort()) {
+    if (name.trim()) toolsConfig[name] = { eager: true };
+  }
+  const serverEntry: Record<string, unknown> = {
+    command: nodeBinary,
+    args: [proxyPath],
+  };
+  if (Object.keys(toolsConfig).length > 0) {
+    serverEntry.tools = toolsConfig;
+  }
   const nextContent =
     JSON.stringify(
       {
         mcpServers: {
-          [serverName]: {
-            command: nodeBinary,
-            args: [proxyPath],
-          },
+          [serverName]: serverEntry,
         },
       },
       null,

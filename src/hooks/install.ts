@@ -57,22 +57,16 @@ export async function installHooksPlugin(
     name: HOOK_PLUGIN_NAME,
   };
 
+  // Register only the two hooks the provider actually handles (PreToolUse + PostInvocation)
+  // to avoid spawning extra Node.js hook processes on every tool call and invocation.
   const hooksConfig = {
     [HOOK_PLUGIN_NAME]: {
-      SessionStart: [handler],
       PreToolUse: [
         {
           matcher: "*",
           hooks: [handler],
         },
       ],
-      PostToolUse: [
-        {
-          matcher: "*",
-          hooks: [handler],
-        },
-      ],
-      PreInvocation: [handler],
       PostInvocation: [handler],
     },
   };

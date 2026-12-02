@@ -7,6 +7,8 @@ import { APICallError, type LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import {
   AcpConnection,
   AcpProcessManager,
+  type AcpSessionPromptResult,
+  type AcpSessionUpdateParams,
   type AcpSpawnFn,
   type ChildProcessLike,
   type JsonRpcRequest,
@@ -910,5 +912,99 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     }
 
     await model.cancelSession("sess-usage", "done");
+  });
+
+  test("resumes suspended tool turn when mid-turn system/user notices trail tool-result without cancelling or looping", async () => {
+    const pending = createPendingToolStore();
+    let emitUpdate: (p: AcpSessionUpdateParams) => void = () => {};
+    let finishPrompt: (res: AcpSessionPromptResult) => void = () => {};
+    let resolveCount = 0;
+    let cancelCount = 0;
+    const seenTrailing: string[][] = [];
+
+    const transport: AcpStreamTransport = {
+      sessionPrompt: async () =>
+        await new Promise<AcpSessionPromptResult>((resolve) => {
+          finishPrompt = resolve;
+        }),
+      sessionCancel: async () => {
+        cancelCount++;
+      },
+      onSessionUpdate: (fn) => {
+        emitUpdate = fn;
+        return () => {};
+      },
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      pending,
+      resolveSession: async () => {
+        resolveCount++;
+        return { transport, sessionId: "sess-midturn", continueSession: false };
+      },
+      onResumeToolTurn: (_opts, _sid, trailing) => {
+        if (trailing && trailing.length > 0) seenTrailing.push(trailing);
+      },
+    });
+
+    const t1 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Enable autostart" }] }],
+    });
+    emitUpdate({
+      sessionId: "sess-midturn",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-mid-1",
+        name: "mcp_opencode-tools_read",
+        rawInput: { path: "AGENTS.md" },
+      },
+    });
+    const wait1 = pending.waitForResult({ toolCallId: "tc-mid-1" });
+    const t1Parts = await collectStream(t1.stream);
+    expect(t1Parts.some((p) => p.type === "tool-call" && p.toolCallId === "tc-mid-1")).toBe(true);
+
+    // OpenCode appends a mid-turn system notice AND a queued user message AFTER role: "tool".
+    const t1Resume = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Enable autostart" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc-mid-1", toolName: "read", input: { path: "AGENTS.md" } }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-mid-1",
+              toolName: "read",
+              output: { type: "text", value: "1: rules" },
+            },
+          ],
+        },
+        { role: "system", content: "The Code Mode tool catalog has changed." },
+        { role: "user", content: [{ type: "text", text: "Never mind, disable autostart instead" }] },
+      ],
+    });
+
+    // Must resume the suspended turn (no new resolveSession, no cancel!) and deliver both tool result and trailing notices.
+    expect(resolveCount).toBe(1);
+    expect(cancelCount).toBe(0);
+    expect((await wait1).output).toBe("1: rules");
+    expect(seenTrailing).toEqual([
+      [
+        "<system-notice>\nThe Code Mode tool catalog has changed.\n</system-notice>",
+        "<user-update>\nNever mind, disable autostart instead\n</user-update>",
+      ],
+    ]);
+
+    emitUpdate({
+      sessionId: "sess-midturn",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Disabled." } },
+    });
+    finishPrompt({ stopReason: "end_turn" });
+    const resumeParts = await collectStream(t1Resume.stream);
+    expect(resumeParts.some((p) => p.type === "text-delta" && p.delta === "Disabled.")).toBe(true);
   });
 });

@@ -616,8 +616,19 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     >;
     const pluginHooks = hooksJson[HOOK_PLUGIN_NAME];
     expect(pluginHooks?.PreToolUse).toBeDefined();
-    expect(pluginHooks?.PostToolUse).toBeDefined();
     expect(pluginHooks?.PostInvocation).toBeDefined();
+    expect(pluginHooks?.PostToolUse).toBeUndefined();
+    expect(pluginHooks?.PreInvocation).toBeUndefined();
+    expect(pluginHooks?.SessionStart).toBeUndefined();
+
+    const mcpPath = installMcpConfig(geminiHome, { eagerTools: ["read", "shell"] });
+    const mcpJson = JSON.parse(readFileSync(mcpPath, "utf8")) as {
+      mcpServers: Record<string, { tools?: Record<string, { eager?: boolean }> }>;
+    };
+    expect(mcpJson.mcpServers["opencode-tools"]?.tools).toEqual({
+      read: { eager: true },
+      shell: { eager: true },
+    });
   });
 
   test("media-only native read_file policy allows media + internal MCP schemas and denies code/text", () => {

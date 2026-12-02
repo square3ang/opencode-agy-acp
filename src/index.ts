@@ -19,8 +19,13 @@ import {
   type AcpPermissionRequestParams,
   type AcpPermissionResponse,
 } from "./acp/index.js";
-import { AgyLanguageModel, type AgySessionResolution } from "./language-model/index.js";
 import {
+  AgyLanguageModel,
+  extractToolResults,
+  type AgySessionResolution,
+} from "./language-model/index.js";
+import {
+  DEFAULT_EAGER_MCP_TOOLS,
   McpToolServer,
   MCP_SERVER_NAME,
   createPendingToolStore,
@@ -216,10 +221,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     const config = resolveConfig(ctx.options as Record<string, unknown> | undefined);
     ensureIsolatedGeminiHome(config.geminiHome);
     await installHooksPlugin(config.geminiHome);
-    installMcpConfig(config.geminiHome);
 
     const pending = createPendingToolStore();
     const mcpServer = new McpToolServer({ pending, debug: config.debug });
+    const knownEagerTools = new Set<string>(DEFAULT_EAGER_MCP_TOOLS);
 
     // Preload cached OpenCode tool definitions so tools/list is never empty
     // if agy acp connects before the first session context hook fires.
@@ -229,11 +234,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         const cached = JSON.parse(readFileSync(toolsCachePath, "utf8")) as McpToolDefinition[];
         if (Array.isArray(cached) && cached.length > 0) {
           mcpServer.setTools("__cached__", cached);
+          for (const t of cached) {
+            if (t && typeof t.name === "string" && t.name.trim()) knownEagerTools.add(t.name);
+          }
         }
       } catch {
         // ignore corrupt cache
       }
     }
+
+    installMcpConfig(config.geminiHome, { eagerTools: Array.from(knownEagerTools) });
 
     await mcpServer.start();
 
@@ -540,6 +550,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           }));
           if (toolDefs.length > 0) {
             mcpServer.setTools(sessionId, toolDefs);
+            let addedEager = false;
+            for (const t of toolDefs) {
+              if (!knownEagerTools.has(t.name)) {
+                knownEagerTools.add(t.name);
+                addedEager = true;
+              }
+            }
+            if (addedEager) {
+              installMcpConfig(config.geminiHome, { eagerTools: Array.from(knownEagerTools) });
+            }
             try {
               const cacheTmp = `${toolsCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
               writeFileSync(cacheTmp, JSON.stringify(toolDefs), "utf8");
@@ -647,7 +667,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         provider: PROVIDER_ID,
         geminiHome: config.geminiHome,
         pending,
-        onResumeToolTurn: (callOptions, resumedAgySessionId) => {
+        onResumeToolTurn: (callOptions, resumedAgySessionId, trailingMessages) => {
           const providerOpts = extractProviderOpts(callOptions);
           const ocSessionId =
             providerOpts?.sessionId ?? agyToOpencodeSession.get(resumedAgySessionId);
@@ -658,6 +678,9 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             (ocSessionId ? sessionStates.get(ocSessionId)?.agent : undefined) ??
             prevSync?.agent;
           processManager.touch(cwd, agent);
+          if (trailingMessages && trailingMessages.length > 0) {
+            hookServer.enqueueReminder(resumedAgySessionId, trailingMessages.join("\n\n"));
+          }
           if (!ocSessionId) return;
           const syncMessages = toSyncMessages(callOptions.prompt);
           const classified = classifySync(prevSync, syncMessages, { agent });
@@ -722,8 +745,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             const appliedModelConfig = getAppliedConfigs(conn);
             const syncMessages = toSyncMessages(callOptions.prompt);
             const prevSync = syncStore.get(ocSessionId);
-            const lastPromptMsg = callOptions.prompt[callOptions.prompt.length - 1];
-            const isToolResultTurn = lastPromptMsg?.role === "tool";
+            const isToolResultTurn = extractToolResults(callOptions.prompt).length > 0;
             const classified = classifySync(prevSync, syncMessages, { agent });
 
             let agySessionId: string;
