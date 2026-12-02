@@ -844,6 +844,7 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     expect(pluginHooks?.PreToolUse).toBeDefined();
     expect(pluginHooks?.PostToolUse).toEqual([
       expect.objectContaining({ matcher: "read_file" }),
+      expect.objectContaining({ matcher: "run_command" }),
     ]);
     expect(pluginHooks?.PostInvocation).toBeDefined();
     expect(pluginHooks?.PreInvocation).toBeUndefined();

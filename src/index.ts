@@ -565,7 +565,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     const sessionHasReadTool = new Map<string, boolean>();
     const sessionHasShellTool = new Map<string, boolean>();
     const agyToOpencodeSession = new Map<string, string>();
-    const bridgedReadResults = new Map<string, string>();
+    const bridgedToolResults = new Map<string, string>();
     const approvedNativeRunCommands = new Map<string, string>();
     let lastActiveAgent: string | undefined;
 
@@ -578,7 +578,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
       }
     };
 
-    const bridgedReadKey = (conversationId: string, toolCallId: string, stepIdx?: number): string =>
+    const bridgedToolKey = (conversationId: string, toolCallId: string, stepIdx?: number): string =>
       toolCallId ? `id:${toolCallId}` : `step:${conversationId}:${String(stepIdx ?? "")}`;
 
     const checkPermission = async (
@@ -692,8 +692,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               }
               if (formatted !== undefined) {
                 setBounded(
-                  bridgedReadResults,
-                  bridgedReadKey(input.conversationId, input.toolCall.id, input.stepIdx),
+                  bridgedToolResults,
+                  bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx),
                   formatted,
                   100,
                 );
@@ -733,19 +733,52 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 reason: "Shell execution is not enabled for this OpenCode session.",
               };
             }
-            const perm = await checkPermission(input.conversationId, "shell", { command: cmd });
-            if (!perm.allowed) {
-              return { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+            const toolCallId =
+              input.toolCall.id ||
+              `run_command:${input.conversationId}:${String(input.stepIdx ?? Date.now())}`;
+            pending.before({
+              toolCallId,
+              conversationId: input.conversationId || undefined,
+              stepIdx: input.stepIdx,
+              toolName: "shell",
+              args: { command: cmd },
+            });
+            try {
+              const result = await pending.waitForResult({
+                toolCallId,
+                conversationId: input.conversationId || undefined,
+                stepIdx: input.stepIdx,
+              });
+              const formatted = formatBridgedToolOutput(result.output);
+              if (result.isError) {
+                return {
+                  decision: "deny",
+                  reason: formatted || "OpenCode shell tool failed",
+                };
+              }
+              if (formatted !== undefined) {
+                setBounded(
+                  bridgedToolResults,
+                  bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx),
+                  formatted,
+                  100,
+                );
+              }
+              if (input.conversationId && input.toolCall.id) {
+                setBounded(
+                  approvedNativeRunCommands,
+                  `${input.conversationId}:${input.toolCall.id}`,
+                  cmd,
+                  100,
+                );
+              }
+              return { decision: "allow" };
+            } catch (err) {
+              return {
+                decision: "deny",
+                reason: err instanceof Error ? err.message : String(err),
+              };
             }
-            if (input.conversationId && input.toolCall.id) {
-              setBounded(
-                approvedNativeRunCommands,
-                `${input.conversationId}:${input.toolCall.id}`,
-                cmd,
-                100,
-              );
-            }
-            return { decision: "allow" };
           }
           const perm = await checkPermission(
             input.conversationId,
@@ -757,19 +790,23 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
         },
         onPostToolUse: async (input) => {
-          if (input.toolCall.name !== "read_file" && input.toolCall.name !== "view_file") {
+          if (
+            input.toolCall.name !== "read_file" &&
+            input.toolCall.name !== "view_file" &&
+            input.toolCall.name !== "run_command"
+          ) {
             return;
           }
-          const keyById = bridgedReadKey(input.conversationId, input.toolCall.id, input.stepIdx);
-          let cached = bridgedReadResults.get(keyById);
+          const keyById = bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx);
+          let cached = bridgedToolResults.get(keyById);
           if (cached !== undefined) {
-            bridgedReadResults.delete(keyById);
+            bridgedToolResults.delete(keyById);
             return { overwriteResult: cached };
           }
-          const keyByStep = bridgedReadKey(input.conversationId, "", input.stepIdx);
-          cached = bridgedReadResults.get(keyByStep);
+          const keyByStep = bridgedToolKey(input.conversationId, "", input.stepIdx);
+          cached = bridgedToolResults.get(keyByStep);
           if (cached !== undefined) {
-            bridgedReadResults.delete(keyByStep);
+            bridgedToolResults.delete(keyByStep);
             return { overwriteResult: cached };
           }
         },
@@ -1501,7 +1538,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
     return async () => {
       unsubscribePendingToolCalls();
-      bridgedReadResults.clear();
+      bridgedToolResults.clear();
       approvedNativeRunCommands.clear();
       await Promise.allSettled(registrations.map((r) => r.dispose()));
       await processManager.disposeAll();
