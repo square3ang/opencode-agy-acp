@@ -382,6 +382,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     });
 
     const registrations: Array<{ dispose: () => Promise<void> }> = [];
+    // OpenCode's AISDK layer caches sdk/language instances keyed by model.settings without
+    // clearing on plugin reload; a per-setup ID forces fresh resolution instead of reusing
+    // a disposed AgyLanguageModel/AcpProcessManager.
+    const pluginInstanceId = randomBytes(6).toString("hex");
 
     registrations.push(
       await ctx.provider.transform((editor) => {
@@ -392,6 +396,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           name: "Antigravity ACP",
           activation: "enabled",
           package: "aisdk:agy-acp",
+          settings: {
+            ...baseInfo.settings,
+            pluginInstanceId,
+          },
         };
         const models: Model.Info[] = DEFAULT_MODELS.map((m) => {
           const base = Model.Info.default(providerID, m.id as Model.ID);
@@ -496,7 +504,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                   methodID: "agy-login" as never,
                   refresh: "managed-by-agy-acp",
                   access: "managed-by-agy-acp",
-                  expires: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+                  expires: Date.now() + 365 * 24 * 3600 * 1000,
                   metadata: { geminiHome: config.geminiHome },
                 };
               },
@@ -504,7 +512,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           },
           refresh: async (cred) => ({
             ...cred,
-            expires: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+            expires: Date.now() + 365 * 24 * 3600 * 1000,
           }),
           label: () => `agy ACP (${config.geminiHome})`,
         });
