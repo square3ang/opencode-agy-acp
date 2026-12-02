@@ -21,8 +21,10 @@ import {
 } from "../src/hooks/index.js";
 import {
   extractReadFilePath,
+  formatBridgedToolOutput,
   isInternalMcpSchemaPath,
   isNativeReadFileAllowed,
+  mapReadFileArgsToOpencodeRead,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -616,8 +618,10 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     >;
     const pluginHooks = hooksJson[HOOK_PLUGIN_NAME];
     expect(pluginHooks?.PreToolUse).toBeDefined();
+    expect(pluginHooks?.PostToolUse).toEqual([
+      expect.objectContaining({ matcher: "read_file" }),
+    ]);
     expect(pluginHooks?.PostInvocation).toBeDefined();
-    expect(pluginHooks?.PostToolUse).toBeUndefined();
     expect(pluginHooks?.PreInvocation).toBeUndefined();
     expect(pluginHooks?.SessionStart).toBeUndefined();
 
@@ -682,5 +686,29 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     ]) {
       expect(isNativeReadFileAllowed(p, geminiHome)).toBe(false);
     }
+
+    // Argument mapping read_file -> OpenCode read
+    expect(mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts" })).toEqual({
+      path: "/work/a.ts",
+    });
+    expect(
+      mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts", StartLine: 10, EndLine: 25 }),
+    ).toEqual({
+      path: "/work/a.ts",
+      offset: 10,
+      limit: 16,
+    });
+    expect(mapReadFileArgsToOpencodeRead("/work/a.ts", { EndLine: 50 })).toEqual({
+      path: "/work/a.ts",
+      limit: 50,
+    });
+    expect(formatBridgedToolOutput("plain")).toBe("plain");
+    expect(
+      formatBridgedToolOutput([
+        { type: "text", text: "line 1" },
+        { type: "text", text: "line 2" },
+      ]),
+    ).toBe("line 1\nline 2");
+    expect(formatBridgedToolOutput([{ type: "media", mime: "image/png" }])).toBeUndefined();
   });
 });

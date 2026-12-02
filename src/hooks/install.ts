@@ -38,7 +38,9 @@ export async function installHooksPlugin(
 ): Promise<InstalledHookPlugin> {
   const clientPath = options.clientPath ?? resolveHookClientPath();
   const nodeBinary = options.nodeBinary ?? "node";
-  const timeout = options.timeoutSeconds ?? 10;
+  const timeout = options.timeoutSeconds ?? 30;
+  // PreToolUse can wait for interactive OpenCode permission prompts on bridged read_file calls.
+  const preToolTimeout = options.timeoutSeconds ?? 300;
 
   const pluginDir = join(geminiHome, "config", "plugins", HOOK_PLUGIN_NAME);
   const pluginJsonPath = join(pluginDir, "plugin.json");
@@ -52,18 +54,31 @@ export async function installHooksPlugin(
     command,
     timeout,
   };
+  const preToolHandler = {
+    type: "command",
+    command,
+    timeout: preToolTimeout,
+  };
 
   const pluginManifest = {
     name: HOOK_PLUGIN_NAME,
   };
 
-  // Register only the two hooks the provider actually handles (PreToolUse + PostInvocation)
-  // to avoid spawning extra Node.js hook processes on every tool call and invocation.
+  // Register only the hooks the provider actually uses:
+  // - PreToolUse (*): PendingToolStore registration + read_file bridge/permission gating
+  // - PostToolUse (read_file only): overwriteResult with OpenCode `read` output (0 overhead on other tools)
+  // - PostInvocation: mid-turn reminder and steering injection
   const hooksConfig = {
     [HOOK_PLUGIN_NAME]: {
       PreToolUse: [
         {
           matcher: "*",
+          hooks: [preToolHandler],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: "read_file",
           hooks: [handler],
         },
       ],

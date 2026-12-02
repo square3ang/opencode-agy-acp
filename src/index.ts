@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { extname, isAbsolute, join, resolve, sep } from "node:path";
 import { Model, Plugin, Provider } from "@opencode/plugin";
@@ -93,6 +93,56 @@ export function isNativeReadFileAllowed(filePath: string, geminiHome: string): b
   if (!filePath.trim()) return false;
   if (isInternalMcpSchemaPath(filePath, geminiHome)) return true;
   return NATIVE_READ_FILE_MEDIA_EXTS.has(extname(filePath).toLowerCase());
+}
+
+export function mapReadFileArgsToOpencodeRead(
+  filePath: string,
+  args?: Record<string, unknown>,
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = { path: filePath };
+  const startRaw = args?.StartLine ?? args?.startLine ?? args?.offset;
+  const endRaw = args?.EndLine ?? args?.endLine;
+  const start =
+    typeof startRaw === "number" && Number.isInteger(startRaw) && startRaw >= 1
+      ? startRaw
+      : undefined;
+  const end =
+    typeof endRaw === "number" && Number.isInteger(endRaw) && endRaw >= 1
+      ? endRaw
+      : undefined;
+  if (start !== undefined) {
+    mapped.offset = start;
+    if (end !== undefined && end >= start) {
+      mapped.limit = end - start + 1;
+    }
+  } else if (end !== undefined) {
+    mapped.limit = end;
+  }
+  return mapped;
+}
+
+export function formatBridgedToolOutput(output: unknown): string | undefined {
+  if (typeof output === "string") return output;
+  if (Array.isArray(output)) {
+    const texts: string[] = [];
+    for (const part of output) {
+      if (
+        part &&
+        typeof part === "object" &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        texts.push((part as { text: string }).text);
+      }
+    }
+    return texts.length > 0 ? texts.join("\n") : undefined;
+  }
+  if (output === null || output === undefined) return "";
+  try {
+    return JSON.stringify(output);
+  } catch {
+    return String(output);
+  }
 }
 
 export function resolveConfig(options?: Record<string, unknown>): AgyProviderConfig {
@@ -248,9 +298,14 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     await mcpServer.start();
 
     const sessionStates = new Map<string, SessionRuntimeState>();
+    const sessionHasReadTool = new Map<string, boolean>();
     const agyToOpencodeSession = new Map<string, string>();
+    const bridgedReadResults = new Map<string, string>();
     let lastActiveSessionId: string | undefined;
     let lastActiveAgent: string | undefined;
+
+    const bridgedReadKey = (conversationId: string, toolCallId: string, stepIdx?: number): string =>
+      toolCallId ? `id:${toolCallId}` : `step:${conversationId}:${String(stepIdx ?? "")}`;
 
     const checkPermission = async (
       conversationId: string,
@@ -291,20 +346,89 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const toolName = input.toolCall.name;
           if (toolName === "read_file" || toolName === "view_file") {
             const targetPath = extractReadFilePath(input.toolCall.arguments);
-            if (!targetPath || !isNativeReadFileAllowed(targetPath, config.geminiHome)) {
+            if (!targetPath) {
               return {
                 decision: "deny",
-                reason:
-                  "read_file is restricted to media files (video, audio, PDF, images). Use the OpenCode `read` tool for text, code, and directory files.",
+                reason: "read_file requires a file path.",
               };
             }
             if (isInternalMcpSchemaPath(targetPath, config.geminiHome)) {
               return { decision: "allow" };
             }
-            const perm = await checkPermission(input.conversationId, "read", { path: targetPath });
-            return perm.allowed
-              ? { decision: "allow" }
-              : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+            if (isNativeReadFileAllowed(targetPath, config.geminiHome)) {
+              const perm = await checkPermission(input.conversationId, "read", { path: targetPath });
+              return perm.allowed
+                ? { decision: "allow" }
+                : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+            }
+
+            // Native read_file ignores PostToolUse overwriteResult when it errors (e.g. directories
+            // or missing files), so redirect those cleanly to OpenCode's `read` tool.
+            const diskPath = isAbsolute(targetPath)
+              ? targetPath
+              : resolve(String(ctx.location.directory), targetPath);
+            let isRegularFile = false;
+            try {
+              isRegularFile = statSync(diskPath).isFile();
+            } catch {
+              isRegularFile = false;
+            }
+            if (!isRegularFile) {
+              return {
+                decision: "deny",
+                reason:
+                  "read_file only reads existing files. Use the OpenCode `read` tool for directories, virtual URIs, or missing files.",
+              };
+            }
+
+            const ocSessionId = agyToOpencodeSession.get(input.conversationId) ?? lastActiveSessionId;
+            const canBridgeRead = ocSessionId
+              ? (sessionHasReadTool.get(ocSessionId) ?? knownEagerTools.has("read"))
+              : false;
+            if (!canBridgeRead) {
+              const perm = await checkPermission(input.conversationId, "read", { path: targetPath });
+              return perm.allowed
+                ? { decision: "allow" }
+                : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+            }
+
+            const toolCallId =
+              input.toolCall.id ||
+              `read_file:${input.conversationId}:${String(input.stepIdx ?? Date.now())}`;
+            const mappedArgs = mapReadFileArgsToOpencodeRead(targetPath, input.toolCall.arguments);
+            pending.before({
+              toolCallId,
+              conversationId: input.conversationId || undefined,
+              stepIdx: input.stepIdx,
+              toolName: "read",
+              args: mappedArgs,
+            });
+            try {
+              const result = await pending.waitForResult({
+                toolCallId,
+                conversationId: input.conversationId || undefined,
+                stepIdx: input.stepIdx,
+              });
+              const formatted = formatBridgedToolOutput(result.output);
+              if (result.isError) {
+                return {
+                  decision: "deny",
+                  reason: formatted || "OpenCode read tool failed",
+                };
+              }
+              if (formatted !== undefined) {
+                bridgedReadResults.set(
+                  bridgedReadKey(input.conversationId, input.toolCall.id, input.stepIdx),
+                  formatted,
+                );
+              }
+              return { decision: "allow" };
+            } catch (err) {
+              return {
+                decision: "deny",
+                reason: err instanceof Error ? err.message : String(err),
+              };
+            }
           }
           const perm = await checkPermission(
             input.conversationId,
@@ -314,6 +438,23 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           return perm.allowed
             ? { decision: "allow" }
             : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
+        },
+        onPostToolUse: async (input) => {
+          if (input.toolCall.name !== "read_file" && input.toolCall.name !== "view_file") {
+            return;
+          }
+          const keyById = bridgedReadKey(input.conversationId, input.toolCall.id, input.stepIdx);
+          let cached = bridgedReadResults.get(keyById);
+          if (cached !== undefined) {
+            bridgedReadResults.delete(keyById);
+            return { overwriteResult: cached };
+          }
+          const keyByStep = bridgedReadKey(input.conversationId, "", input.stepIdx);
+          cached = bridgedReadResults.get(keyByStep);
+          if (cached !== undefined) {
+            bridgedReadResults.delete(keyByStep);
+            return { overwriteResult: cached };
+          }
         },
       },
     });
@@ -541,6 +682,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const agent = input.agent ? String(input.agent) : undefined;
           lastActiveSessionId = sessionId;
           if (agent) lastActiveAgent = agent;
+          sessionHasReadTool.set(sessionId, "read" in input.tools);
 
           const toolDefs: McpToolDefinition[] = Object.entries(input.tools).map(([name, def]) => ({
             name,
@@ -943,6 +1085,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
     return async () => {
       unsubscribePendingToolCalls();
+      bridgedReadResults.clear();
       await Promise.allSettled(registrations.map((r) => r.dispose()));
       await processManager.disposeAll();
       pending.clear("Plugin shutting down");

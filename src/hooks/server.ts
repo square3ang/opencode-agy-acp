@@ -19,6 +19,8 @@ export interface HookServerOptions {
   token?: string;
   debug?: boolean;
   serverName?: string;
+  /** Client socket timeout exported via OPENCODE_AGY_HOOK_TIMEOUT_MS (default: 300000). */
+  timeoutMs?: number;
   pending?: PendingToolStore;
   handlers?: HookEventHandlers;
 }
@@ -48,6 +50,7 @@ export class HookServer {
   private readonly token: string | undefined;
   private readonly debug: boolean;
   private readonly serverName: string;
+  private readonly timeoutMs: number;
   private readonly pending: PendingToolStore | undefined;
   private readonly handlers: HookEventHandlers;
   private readonly reminders = new Map<string, string[]>();
@@ -58,6 +61,7 @@ export class HookServer {
     this.token = options.token;
     this.debug = options.debug ?? false;
     this.serverName = options.serverName ?? MCP_SERVER_NAME;
+    this.timeoutMs = options.timeoutMs ?? 300_000;
     this.pending = options.pending;
     this.handlers = options.handlers ?? {};
   }
@@ -69,6 +73,7 @@ export class HookServer {
   getEnv(): Record<string, string> {
     const env: Record<string, string> = {
       OPENCODE_AGY_HOOK_SOCK: this.socketPath,
+      OPENCODE_AGY_HOOK_TIMEOUT_MS: String(this.timeoutMs),
     };
     if (this.token) {
       env.OPENCODE_AGY_HOOK_TOKEN = this.token;
