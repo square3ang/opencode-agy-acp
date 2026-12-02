@@ -197,6 +197,8 @@ export interface SyncState {
   /** Per-message SHA-256 hashes for prefix matching. */
   messageHashes: string[];
   agent?: string;
+  /** SHA-256 hashes of normalized system/instruction entries last seen by this session. */
+  instructionHashes?: Record<string, string>;
   updatedAt: number;
 }
 

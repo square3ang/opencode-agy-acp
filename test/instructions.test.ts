@@ -6,7 +6,9 @@ import {
   REMINDER_PRECEDENCE_RULE,
   buildInitialContext,
   diffTurnReminders,
+  diffTurnRemindersFromHashes,
   ensureIsolatedGeminiHome,
+  hashInstructions,
   writeAgentFile,
 } from "../src/instructions/index.js";
 
@@ -161,5 +163,32 @@ describe("diffTurnReminders", () => {
     expect(diff).toContain("[Updated: new-rule]\nFormat with prettier.");
     expect(diff).toContain("[Removed: old-rule]");
     expect(diff).not.toContain("Date: 2026-12-02");
+  });
+
+  test("diffTurnRemindersFromHashes detects system prompt and instruction drift across restarts", () => {
+    const prevHashes = hashInstructions({
+      system: "Today's date: 2026-12-01\nBase prompt v1.",
+      "AGENTS.md": "Use bun.",
+      "removed-plugin": "Old rule.",
+    });
+
+    expect(
+      diffTurnRemindersFromHashes(prevHashes, {
+        system: "Today's date: 2026-12-02\nBase prompt v1.",
+        "AGENTS.md": "Use bun.",
+        "removed-plugin": "Old rule.",
+      }),
+    ).toBeNull();
+
+    const diff = diffTurnRemindersFromHashes(prevHashes, {
+      system: "Base prompt v2.",
+      "AGENTS.md": "Use bun.",
+      "added-plugin": "New rule.",
+    });
+    expect(diff).not.toBeNull();
+    expect(diff).toContain("[Updated: system]\nBase prompt v2.");
+    expect(diff).toContain("[Updated: added-plugin]\nNew rule.");
+    expect(diff).toContain("[Removed: removed-plugin]");
+    expect(diff).not.toContain("AGENTS.md");
   });
 });

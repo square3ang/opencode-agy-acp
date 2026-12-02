@@ -29,12 +29,15 @@ export interface AcpProcessManagerOptions {
 export interface AcquireConnectionOptions {
   cwd: string;
   agent?: string;
+  /** Changing launchKey (e.g. agent.md prompt hash) retires the pooled process and spawns a fresh one. */
+  launchKey?: string;
   extraEnv?: Record<string, string>;
 }
 
 interface PoolEntry {
   key: string;
   connection: AcpConnection;
+  launchKey?: string;
   lastUsedAt: number;
   inUse: number;
 }
@@ -42,6 +45,7 @@ interface PoolEntry {
 export class AcpProcessManager {
   private readonly opts: AcpProcessManagerOptions;
   private readonly pool = new Map<string, PoolEntry>();
+  private readonly retired = new Set<PoolEntry>();
   private readonly inflight = new Map<string, Promise<AcpConnection>>();
   private reapTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -73,10 +77,18 @@ export class AcpProcessManager {
     const key = this.makeKey(req.cwd, req.agent);
     const existing = this.pool.get(key);
     if (existing && existing.connection.isAlive()) {
-      existing.lastUsedAt = Date.now();
-      return existing.connection;
-    }
-    if (existing) {
+      if (req.launchKey === undefined || existing.launchKey === req.launchKey) {
+        existing.lastUsedAt = Date.now();
+        return existing.connection;
+      }
+      // System prompt / launch config changed: retire old process so fresh sessions reload agent.md.
+      this.pool.delete(key);
+      if (existing.inUse === 0) {
+        await existing.connection.close().catch(() => {});
+      } else {
+        this.retired.add(existing);
+      }
+    } else if (existing) {
       this.pool.delete(key);
     }
 
@@ -106,6 +118,7 @@ export class AcpProcessManager {
       this.pool.set(key, {
         key,
         connection: conn,
+        launchKey: req.launchKey,
         lastUsedAt: Date.now(),
         inUse: 0,
       });
@@ -127,7 +140,19 @@ export class AcpProcessManager {
     }
   }
 
-  markActive(cwd: string, agent: string | undefined, active: boolean): void {
+  markActive(cwd: string, agent: string | undefined, active: boolean, connection?: AcpConnection): void {
+    if (connection) {
+      for (const retired of this.retired) {
+        if (retired.connection !== connection) continue;
+        retired.inUse = Math.max(0, retired.inUse + (active ? 1 : -1));
+        retired.lastUsedAt = Date.now();
+        if (retired.inUse === 0) {
+          this.retired.delete(retired);
+          void retired.connection.close().catch(() => {});
+        }
+        return;
+      }
+    }
     const entry = this.pool.get(this.makeKey(cwd, agent));
     if (!entry) return;
     entry.inUse = Math.max(0, entry.inUse + (active ? 1 : -1));
@@ -157,6 +182,16 @@ export class AcpProcessManager {
         toClose.push(entry);
       }
     }
+    for (const entry of this.retired) {
+      if (!entry.connection.isAlive()) {
+        this.retired.delete(entry);
+        continue;
+      }
+      if (entry.inUse === 0 || now - entry.lastUsedAt >= idleMs) {
+        this.retired.delete(entry);
+        toClose.push(entry);
+      }
+    }
 
     await Promise.allSettled(toClose.map((entry) => entry.connection.close()));
     return toClose.length;
@@ -168,8 +203,9 @@ export class AcpProcessManager {
       clearInterval(this.reapTimer);
       this.reapTimer = null;
     }
-    const entries = Array.from(this.pool.values());
+    const entries = [...this.pool.values(), ...this.retired];
     this.pool.clear();
+    this.retired.clear();
     await Promise.allSettled(entries.map((entry) => entry.connection.close()));
   }
 }

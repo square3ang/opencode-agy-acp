@@ -723,14 +723,25 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       reapIntervalMs: 60_000,
     });
 
-    const c1 = await manager.acquire({ cwd: "/tmp/a", agent: "build" });
-    const c2 = await manager.acquire({ cwd: "/tmp/a", agent: "build" });
+    const c1 = await manager.acquire({ cwd: "/tmp/a", agent: "build", launchKey: "prompt-v1" });
+    const c2 = await manager.acquire({ cwd: "/tmp/a", agent: "build", launchKey: "prompt-v1" });
     const c3 = await manager.acquire({ cwd: "/tmp/a", agent: "plan" });
 
     expect(c1).toBe(c2);
     expect(c1).not.toBe(c3);
     expect(spawns).toBe(2);
     expect(manager.size).toBe(2);
+
+    // Changing launchKey (e.g. updated agent.md) retires the old process and spawns a fresh one.
+    manager.markActive("/tmp/a", "build", true, c1);
+    const c4 = await manager.acquire({ cwd: "/tmp/a", agent: "build", launchKey: "prompt-v2" });
+    expect(c4).not.toBe(c1);
+    expect(c1.isAlive()).toBe(true); // stays alive while in-flight turn completes
+    expect(spawns).toBe(3);
+
+    manager.markActive("/tmp/a", "build", false, c1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(c1.isAlive()).toBe(false); // closed once its in-flight turn ends
 
     const reaped = await manager.reapIdle(Date.now() + 5000);
     expect(reaped).toBe(2);

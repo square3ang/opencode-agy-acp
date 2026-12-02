@@ -32,8 +32,10 @@ import { HookServer, installHooksPlugin } from "./hooks/index.js";
 import { classifySync, createSyncStore } from "./sync/index.js";
 import {
   buildInitialContext,
-  diffTurnReminders,
+  diffTurnRemindersFromHashes,
   ensureIsolatedGeminiHome,
+  hashInstructions,
+  hashInstructionText,
   stripEnvAndDateLines,
   writeAgentFile,
 } from "./instructions/index.js";
@@ -114,7 +116,9 @@ export function resolveConfig(options?: Record<string, unknown>): AgyProviderCon
 interface SessionRuntimeState {
   sessionId: string;
   agent?: string;
+  launchKey?: string;
   instructions: Record<string, string>;
+  instructionHashes: Record<string, string>;
   instructionState: InstructionState;
   pendingReminder?: string;
 }
@@ -549,8 +553,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             input.system as ReadonlyArray<{ text?: string; metadata?: Record<string, unknown> }>,
           );
 
+          let launchKey: string | undefined;
           if (agent) {
             const promptBody = agentPrompt || `You are acting as the OpenCode "${agent}" agent.`;
+            launchKey = hashInstructionText(promptBody);
             if (writtenAgentPrompts.get(agent) !== promptBody) {
               const agentSpec: AgentPromptSpec = {
                 name: agent,
@@ -564,26 +570,44 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           } else if (agentPrompt) {
             nextInstructions["system"] = agentPrompt;
           }
+
+          // Track agentPrompt in instructionHashes too: agy snapshots agent.md per session,
+          // so continuing sessions need a <system-reminder> when agentPrompt changes.
+          const trackedEntries: Record<string, string> =
+            agent && agentPrompt ? { ...nextInstructions, system: agentPrompt } : nextInstructions;
+          const nextHashes = hashInstructions(trackedEntries);
+
           const existing = sessionStates.get(sessionId);
           if (!existing) {
+            const prevSync = syncStore.get(sessionId);
+            const reminder = prevSync?.instructionHashes
+              ? diffTurnRemindersFromHashes(prevSync.instructionHashes, trackedEntries)
+              : null;
             sessionStates.set(sessionId, {
               sessionId,
               agent,
+              launchKey,
               instructions: nextInstructions,
+              instructionHashes: nextHashes,
               instructionState: {
                 agent,
                 entries: nextInstructions,
                 pendingReminders: [],
               },
+              pendingReminder: reminder ?? undefined,
             });
           } else {
-            const reminder = diffTurnReminders(existing.instructions, nextInstructions);
+            const reminder = diffTurnRemindersFromHashes(existing.instructionHashes, trackedEntries);
             existing.agent = agent;
+            existing.launchKey = launchKey;
             existing.instructions = nextInstructions;
+            existing.instructionHashes = nextHashes;
             existing.instructionState.agent = agent;
             existing.instructionState.entries = nextInstructions;
             if (reminder) {
-              existing.pendingReminder = reminder;
+              existing.pendingReminder = existing.pendingReminder
+                ? `${existing.pendingReminder}\n\n${reminder}`
+                : reminder;
               const synced = syncStore.get(sessionId);
               if (synced) {
                 hookServer.enqueueReminder(synced.agySessionId, reminder);
@@ -643,6 +667,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             fingerprint: classified.fingerprint,
             messageHashes: classified.messageHashes,
             agent,
+            instructionHashes:
+              sessionStates.get(ocSessionId)?.instructionHashes ?? prevSync?.instructionHashes,
             updatedAt: Date.now(),
           });
         },
@@ -660,7 +686,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             const agent = providerOpts?.agent ?? lastActiveAgent;
             const effort = providerOpts?.effort;
             const conn = await processManager.acquire({ cwd, agent });
-            processManager.markActive(cwd, agent, true);
+            processManager.markActive(cwd, agent, true, conn);
             try {
               const created = await conn.sessionNew({ cwd, mcpServers: [] });
               const agySessionId = created.sessionId;
@@ -672,10 +698,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 transport: conn,
                 sessionId: agySessionId,
                 continueSession: false,
-                onTurnEnd: () => processManager.markActive(cwd, agent, false),
+                onTurnEnd: () => processManager.markActive(cwd, agent, false, conn),
               };
             } catch (err) {
-              processManager.markActive(cwd, agent, false);
+              processManager.markActive(cwd, agent, false, conn);
               throw err;
             }
           }
@@ -685,8 +711,12 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const agent = providerOpts?.agent ?? state?.agent;
           const effort = providerOpts?.effort;
 
-          const conn = await processManager.acquire({ cwd, agent });
-          processManager.markActive(cwd, agent, true);
+          const conn = await processManager.acquire({
+            cwd,
+            agent,
+            launchKey: state?.launchKey,
+          });
+          processManager.markActive(cwd, agent, true, conn);
           try {
             const loadedAgySessions = getLoadedSessions(conn);
             const appliedModelConfig = getAppliedConfigs(conn);
@@ -778,6 +808,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               fingerprint: classified.fingerprint,
               messageHashes: classified.messageHashes,
               agent,
+              instructionHashes: state?.instructionHashes ?? prevSync?.instructionHashes,
               updatedAt: Date.now(),
             });
 
@@ -787,10 +818,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               continueSession,
               initialContext,
               reminder,
-              onTurnEnd: () => processManager.markActive(cwd, agent, false),
+              onTurnEnd: () => processManager.markActive(cwd, agent, false, conn),
             };
           } catch (err) {
-            processManager.markActive(cwd, agent, false);
+            processManager.markActive(cwd, agent, false, conn);
             throw err;
           }
         },

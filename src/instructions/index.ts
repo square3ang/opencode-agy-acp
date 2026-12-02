@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentPromptSpec, InstructionEntry } from "../types.js";
@@ -123,6 +123,43 @@ export function diffTurnReminders(
   const prevKeys = Object.keys(prev).sort();
   for (const key of prevKeys) {
     if (!(key in next) && stripEnvAndDateLines(prev[key] ?? "")) {
+      changes.push(`[Removed: ${key}] Previous instruction no longer applies.`);
+    }
+  }
+
+  if (changes.length === 0) return null;
+  return `<system-reminder>\n${changes.join("\n\n")}\n</system-reminder>`;
+}
+
+export function hashInstructionText(text: string): string {
+  return createHash("sha256").update(stripEnvAndDateLines(text)).digest("hex");
+}
+
+export function hashInstructions(entries: Record<string, string>): Record<string, string> {
+  const hashes: Record<string, string> = {};
+  for (const key of Object.keys(entries).sort()) {
+    const cleaned = stripEnvAndDateLines(entries[key] ?? "");
+    if (!cleaned) continue;
+    hashes[key] = createHash("sha256").update(cleaned).digest("hex");
+  }
+  return hashes;
+}
+
+export function diffTurnRemindersFromHashes(
+  prevHashes: Record<string, string>,
+  next: Record<string, string>,
+): string | null {
+  const changes: string[] = [];
+  for (const key of Object.keys(next).sort()) {
+    const nextVal = stripEnvAndDateLines(next[key] ?? "");
+    if (!nextVal) continue;
+    const nextHash = createHash("sha256").update(nextVal).digest("hex");
+    if (prevHashes[key] === nextHash) continue;
+    changes.push(`[Updated: ${key}]\n${nextVal}`);
+  }
+
+  for (const key of Object.keys(prevHashes).sort()) {
+    if (prevHashes[key] && !stripEnvAndDateLines(next[key] ?? "")) {
       changes.push(`[Removed: ${key}] Previous instruction no longer applies.`);
     }
   }
