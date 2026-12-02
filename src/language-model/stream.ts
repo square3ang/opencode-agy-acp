@@ -264,6 +264,8 @@ export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedTool
   return extractTrailingTurnTail(prompt).toolResults;
 }
 
+const DATA_URL_BASE64_RE = /^data:[^,]*;base64,(.+)$/s;
+
 function toImageBase64(data: unknown): string | null {
   if (data instanceof Uint8Array) {
     return Buffer.from(data).toString("base64");
@@ -271,8 +273,11 @@ function toImageBase64(data: unknown): string | null {
   if (typeof data === "string") {
     const trimmed = data.trim();
     if (!trimmed) return null;
-    const dataUrlMatch = /^data:[^;]+;base64,(.+)$/s.exec(trimmed);
-    if (dataUrlMatch?.[1]) return dataUrlMatch[1];
+    if (/^https?:\/\//i.test(trimmed)) return null;
+    if (/^data:/i.test(trimmed)) {
+      const match = DATA_URL_BASE64_RE.exec(trimmed);
+      return match?.[1] ?? null;
+    }
     if (trimmed.startsWith("file://")) {
       try {
         return readFileSync(fileURLToPath(trimmed)).toString("base64");
@@ -284,8 +289,8 @@ function toImageBase64(data: unknown): string | null {
   }
   if (data instanceof URL) {
     if (data.protocol === "data:") {
-      const idx = data.href.indexOf(",");
-      return idx >= 0 ? data.href.slice(idx + 1) : null;
+      const match = DATA_URL_BASE64_RE.exec(data.href);
+      return match?.[1] ?? null;
     }
     if (data.protocol === "file:") {
       try {
@@ -294,6 +299,7 @@ function toImageBase64(data: unknown): string | null {
         return null;
       }
     }
+    return null;
   }
   return null;
 }
@@ -320,9 +326,84 @@ function extractUserParts(
   return { text: texts.join("\n"), images };
 }
 
+// Conservative cap below agy CLI <USER_REQUEST> tail-truncation threshold (~32KB-48KB).
+const DEFAULT_REPLAY_MAX_BYTES = 24_000;
+const REPLAY_OMISSION_MARKER = "[... earlier conversation omitted ...]";
+const REPLAY_CONTEXT_TRUNCATED_SUFFIX = "\n[... context truncated ...]";
+const BLOCK_SEP = "\n\n";
+const BLOCK_SEP_BYTES = 2;
+
+function utf8Bytes(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
+
+function truncateUtf8(s: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Bytes(s) <= maxBytes) return s;
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8Bytes(s.slice(0, mid)) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo > 0) {
+    const code = s.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo--;
+  }
+  return s.slice(0, lo);
+}
+
+function formatReplayMessage(
+  msg: LanguageModelV3Prompt[number],
+  hasInitialContext: boolean,
+): { text: string; images: AcpPromptContent[] } {
+  if (msg.role === "system") {
+    // Avoid duplicating system instructions already injected via sanitized initialContext.
+    return { text: !hasInitialContext ? msg.content.trim() : "", images: [] };
+  }
+  if (msg.role === "user") {
+    return extractUserParts(msg.content);
+  }
+  if (msg.role === "assistant") {
+    const parts: string[] = [];
+    for (const p of msg.content) {
+      if (p.type === "text" && p.text) parts.push(p.text);
+      else if (p.type === "tool-call") {
+        const inputStr = typeof p.input === "string" ? p.input : JSON.stringify(p.input ?? {});
+        parts.push(`[Tool call: ${p.toolName}(${inputStr.slice(0, 300)})]`);
+      }
+    }
+    return { text: parts.length > 0 ? `[Assistant]\n${parts.join("\n")}` : "", images: [] };
+  }
+  if (msg.role === "tool") {
+    const parts: string[] = [];
+    for (const p of msg.content) {
+      if (p.type === "tool-result") {
+        const unwrapped = unwrapToolResultOutput(p.output);
+        const raw =
+          typeof unwrapped.output === "string"
+            ? unwrapped.output
+            : JSON.stringify(unwrapped.output ?? "");
+        parts.push(`[Tool result: ${p.toolName}] ${raw.slice(0, 1000)}`);
+      }
+    }
+    return { text: parts.join("\n"), images: [] };
+  }
+  return { text: "", images: [] };
+}
+
 export function formatPromptToAcpContent(
   prompt: LanguageModelV3Prompt,
-  opts: { initialContext?: string; reminder?: string; lastTurnOnly?: boolean } = {},
+  opts: {
+    initialContext?: string;
+    reminder?: string;
+    lastTurnOnly?: boolean;
+    maxReplayBytes?: number;
+  } = {},
 ): AcpPromptContent[] {
   const blocks: string[] = [];
   const images: AcpPromptContent[] = [];
@@ -332,66 +413,161 @@ export function formatPromptToAcpContent(
       blocks.push(opts.reminder.trim());
     }
     const trailingBlocks: string[] = [];
+    let sawUser = false;
+    let sawTool = false;
     for (let i = prompt.length - 1; i >= 0; i--) {
       const msg = prompt[i];
       if (!msg) continue;
-      if (msg.role === "assistant" || msg.role === "tool") {
-        if (trailingBlocks.length > 0 || images.length > 0) break;
+      if (msg.role === "assistant") break;
+      if (msg.role === "tool") {
+        if (sawUser) break;
+        sawTool = true;
+        const formatted = formatReplayMessage(msg, true);
+        if (formatted.text) trailingBlocks.unshift(formatted.text);
         continue;
       }
+      if (sawTool) break;
       if (msg.role === "user") {
+        sawUser = true;
         const extracted = extractUserParts(msg.content);
         if (extracted.text) trailingBlocks.unshift(extracted.text);
         if (extracted.images.length > 0) images.unshift(...extracted.images);
-      } else if (msg.role === "system" && msg.content.trim()) {
-        trailingBlocks.unshift(msg.content.trim());
+      } else if (msg.role === "system") {
+        if (sawUser) break;
+        if (msg.content.trim()) trailingBlocks.unshift(msg.content.trim());
       }
     }
     blocks.push(...trailingBlocks);
   } else {
-    const hasInitialContext = Boolean(opts.initialContext?.trim());
-    if (hasInitialContext) {
-      blocks.push(opts.initialContext!.trim());
-    }
-    for (const msg of prompt) {
-      if (msg.role === "system") {
-        // Avoid duplicating system instructions already injected via sanitized initialContext.
-        if (!hasInitialContext && msg.content.trim()) blocks.push(msg.content.trim());
-      } else if (msg.role === "user") {
-        const extracted = extractUserParts(msg.content);
-        if (extracted.text) blocks.push(extracted.text);
-        images.push(...extracted.images);
-      } else if (msg.role === "assistant") {
-        const parts: string[] = [];
-        for (const p of msg.content) {
-          if (p.type === "text" && p.text) parts.push(p.text);
-          else if (p.type === "tool-call") {
-            const inputStr = typeof p.input === "string" ? p.input : JSON.stringify(p.input ?? {});
-            parts.push(`[Tool call: ${p.toolName}(${inputStr.slice(0, 300)})]`);
-          }
-        }
-        if (parts.length > 0) blocks.push(`[Assistant]\n${parts.join("\n")}`);
-      } else if (msg.role === "tool") {
-        const parts: string[] = [];
-        for (const p of msg.content) {
-          if (p.type === "tool-result") {
-            const unwrapped = unwrapToolResultOutput(p.output);
-            const raw =
-              typeof unwrapped.output === "string"
-                ? unwrapped.output
-                : JSON.stringify(unwrapped.output ?? "");
-            parts.push(`[Tool result: ${p.toolName}] ${raw.slice(0, 1000)}`);
-          }
-        }
-        if (parts.length > 0) blocks.push(parts.join("\n"));
+    const rawContext = opts.initialContext?.trim() ?? "";
+    const hasInitialContext = Boolean(rawContext);
+    const reminder = opts.reminder?.trim() ?? "";
+    const maxBytes = opts.maxReplayBytes ?? DEFAULT_REPLAY_MAX_BYTES;
+
+    let tailStart = prompt.length;
+    let sawTailUser = false;
+    for (let i = prompt.length - 1; i >= 0; i--) {
+      const msg = prompt[i];
+      if (!msg) continue;
+      if (msg.role === "assistant" || msg.role === "tool") break;
+      if (msg.role === "user") {
+        sawTailUser = true;
+        tailStart = i;
+      } else if (msg.role === "system" && sawTailUser) {
+        break;
       }
     }
-    if (opts.reminder?.trim()) {
-      blocks.push(opts.reminder.trim());
+    if (!sawTailUser && prompt.length > 0) {
+      tailStart = prompt.length - 1;
+    }
+
+    const historyEntries: Array<{ text: string; images: AcpPromptContent[] }> = [];
+    const tailBlocks: string[] = [];
+    const tailImages: AcpPromptContent[] = [];
+
+    for (let i = 0; i < prompt.length; i++) {
+      const msg = prompt[i];
+      if (!msg) continue;
+      const formatted = formatReplayMessage(msg, hasInitialContext);
+      if (i < tailStart) {
+        if (formatted.text || formatted.images.length > 0) {
+          historyEntries.push(formatted);
+        }
+      } else {
+        if (formatted.text) tailBlocks.push(formatted.text);
+        tailImages.push(...formatted.images);
+      }
+    }
+    if (reminder) {
+      tailBlocks.push(reminder);
+    }
+
+    const fullBlocks: string[] = [];
+    if (hasInitialContext) fullBlocks.push(rawContext);
+    for (const h of historyEntries) {
+      if (h.text) fullBlocks.push(h.text);
+    }
+    fullBlocks.push(...tailBlocks);
+
+    const fullCombined = fullBlocks.join(BLOCK_SEP).trim();
+    if (utf8Bytes(fullCombined) <= maxBytes) {
+      blocks.push(...fullBlocks);
+      for (const h of historyEntries) images.push(...h.images);
+      images.push(...tailImages);
+    } else {
+      const tailText = tailBlocks.join(BLOCK_SEP).trim();
+      let remaining = maxBytes - utf8Bytes(tailText);
+
+      // Cap initialContext share so it cannot starve the latest user turn.
+      let keptContext = "";
+      if (hasInitialContext && remaining > 0) {
+        const sepCost = tailText ? BLOCK_SEP_BYTES : 0;
+        const maxContextShare =
+          historyEntries.length > 0 ? Math.floor(maxBytes * 0.5) : maxBytes;
+        const contextBudget = Math.min(maxContextShare, remaining - sepCost);
+        if (utf8Bytes(rawContext) <= contextBudget) {
+          keptContext = rawContext;
+          remaining -= utf8Bytes(keptContext) + sepCost;
+        } else if (contextBudget > utf8Bytes(REPLAY_CONTEXT_TRUNCATED_SUFFIX) + 16) {
+          const prefix = truncateUtf8(
+            rawContext,
+            contextBudget - utf8Bytes(REPLAY_CONTEXT_TRUNCATED_SUFFIX),
+          ).trimEnd();
+          if (prefix) {
+            keptContext = `${prefix}${REPLAY_CONTEXT_TRUNCATED_SUFFIX}`;
+            remaining -= utf8Bytes(keptContext) + sepCost;
+          }
+        }
+      }
+
+      // Fill conversation history newest-to-oldest until budget is reached.
+      const historyWithText = historyEntries.filter((e) => e.text.length > 0);
+      const keptHistory: Array<{ text: string; images: AcpPromptContent[] }> = [];
+      let droppedHistory = false;
+      const hasSurrounding = Boolean(keptContext || tailText);
+
+      if (historyWithText.length > 0 && remaining > 0) {
+        let allHistoryBytes = hasSurrounding ? BLOCK_SEP_BYTES : 0;
+        for (let i = 0; i < historyWithText.length; i++) {
+          if (i > 0) allHistoryBytes += BLOCK_SEP_BYTES;
+          allHistoryBytes += utf8Bytes(historyWithText[i]!.text);
+        }
+
+        if (allHistoryBytes <= remaining) {
+          keptHistory.push(...historyWithText);
+          remaining -= allHistoryBytes;
+        } else {
+          const markerCost =
+            utf8Bytes(REPLAY_OMISSION_MARKER) + (hasSurrounding ? BLOCK_SEP_BYTES : 0);
+          if (markerCost <= remaining) {
+            droppedHistory = true;
+            remaining -= markerCost;
+            for (let i = historyWithText.length - 1; i >= 0; i--) {
+              const entry = historyWithText[i]!;
+              const cost = utf8Bytes(entry.text) + BLOCK_SEP_BYTES;
+              if (cost <= remaining) {
+                keptHistory.unshift(entry);
+                remaining -= cost;
+              } else {
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (keptContext) blocks.push(keptContext);
+      if (droppedHistory) blocks.push(REPLAY_OMISSION_MARKER);
+      for (const h of keptHistory) {
+        blocks.push(h.text);
+        images.push(...h.images);
+      }
+      if (tailText) blocks.push(tailText);
+      images.push(...tailImages);
     }
   }
 
-  const combined = blocks.join("\n\n").trim();
+  const combined = blocks.join(BLOCK_SEP).trim();
   const result: AcpPromptContent[] = [];
   if (combined || images.length === 0) {
     result.push({ type: "text", text: combined });
@@ -444,6 +620,7 @@ interface ActiveTurn {
   openBlock: { kind: "text" | "reasoning"; id: string } | null;
   blockSeq: number;
   cancelling: boolean;
+  cancelPromise?: Promise<void>;
   cleanupAbort: (() => void) | null;
   onTurnEnd?: () => void;
   turnEnded: boolean;
@@ -480,7 +657,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       : this.activeTurns.size === 1
         ? Array.from(this.activeTurns.values())[0]
         : undefined;
-    if (!turn) return;
+    if (!turn || turn.cancelling) return;
 
     const normalized: AcpToolCallEvent = {
       toolCallId: call.toolCallId,
@@ -563,6 +740,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       );
 
       if (isResumingTurn && existingTurn) {
+        resolved.onTurnEnd?.();
         turn = existingTurn;
         turn.suspendedForToolCall = false;
         const unseenTrailing = this.collectUnseenTrailingMessages(turn, trailingMessages);
@@ -575,6 +753,19 @@ export class AgyLanguageModel implements LanguageModelV3 {
           });
         }
       } else {
+        if (options.abortSignal?.aborted) {
+          resolved.onTurnEnd?.();
+          const abortErr = new Error("ACP stream cancelled");
+          abortErr.name = "AbortError";
+          const stream = new ReadableStream<LanguageModelV3StreamPart>({
+            start(controller) {
+              controller.enqueue({ type: "stream-start", warnings: [] });
+              controller.enqueue({ type: "error", error: abortErr });
+              controller.close();
+            },
+          });
+          return { stream };
+        }
         if (existingTurn) {
           await this.cancelTurn(existingTurn, "superseded");
         }
@@ -850,12 +1041,23 @@ export class AgyLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private setLastSessionUsage(sessionId: string, usage: AcpRawUsage): void {
+    if (this.lastSessionUsage.has(sessionId)) {
+      this.lastSessionUsage.delete(sessionId);
+    }
+    this.lastSessionUsage.set(sessionId, usage);
+    if (this.lastSessionUsage.size > 200) {
+      const oldest = this.lastSessionUsage.keys().next().value;
+      if (oldest !== undefined) this.lastSessionUsage.delete(oldest);
+    }
+  }
+
   private captureUsageUpdate(turn: ActiveTurn, update: AcpSessionUpdatePayload): void {
     const captured = extractUsageFromUpdate(update);
     if (!captured) return;
     turn.latestUsage = captured;
     turn.usageUpdateCount += 1;
-    this.lastSessionUsage.set(turn.sessionId, captured);
+    this.setLastSessionUsage(turn.sessionId, captured);
   }
 
   private extractMcpToolCall(
@@ -1033,7 +1235,9 @@ export class AgyLanguageModel implements LanguageModelV3 {
     }
     turn.controller = null;
     turn.unsubscribe();
-    this.activeTurns.delete(turn.sessionId);
+    if (this.activeTurns.get(turn.sessionId) === turn) {
+      this.activeTurns.delete(turn.sessionId);
+    }
     this.notifyTurnEnded(turn);
 
     if (!controller) return;
@@ -1063,7 +1267,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
           ? turn.promptResult!.usage
           : (turn.latestUsage ?? turn.promptResult?.usage);
     if (rawUsage && hasPositiveUsage(rawUsage)) {
-      this.lastSessionUsage.set(turn.sessionId, rawUsage);
+      this.setLastSessionUsage(turn.sessionId, rawUsage);
     }
     const usage = toLanguageModelV3Usage(rawUsage);
     const finishReason = toFinishReason(turn.promptResult?.stopReason);
@@ -1112,37 +1316,57 @@ export class AgyLanguageModel implements LanguageModelV3 {
    * 2. drain remaining ACP updates until prompt settles (bounded timeout)
    * 3. pending.clear()
    */
-  private async cancelTurn(turn: ActiveTurn, reason: string): Promise<void> {
-    if (turn.cancelling) return;
+  private cancelTurn(turn: ActiveTurn, reason: string): Promise<void> {
+    if (turn.cancelling) return turn.cancelPromise ?? Promise.resolve();
     turn.cancelling = true;
     turn.suspendedForToolCall = false;
+    turn.cleanupAbort?.();
+    turn.cleanupAbort = null;
+    const controller = turn.controller;
+    turn.controller = null;
+    if (controller) {
+      try {
+        controller.close();
+      } catch {
+        // stream already closed
+      }
+    }
     this.record(turn.sessionId, "cancel", { reason });
 
-    try {
-      await turn.transport.sessionCancel(turn.sessionId);
-    } catch {
-      // ignore cancel send failure if process already exited
-    }
+    turn.cancelPromise = (async () => {
+      try {
+        await turn.transport.sessionCancel(turn.sessionId);
+      } catch {
+        // ignore cancel send failure if process already exited
+      }
 
-    if (!turn.promptSettled) {
-      await Promise.race([
-        turn.promptPromise.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, this.cancelDrainTimeoutMs);
-          t.unref?.();
-        }),
-      ]);
-    }
+      if (!turn.promptSettled) {
+        await Promise.race([
+          turn.promptPromise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, this.cancelDrainTimeoutMs);
+            t.unref?.();
+          }),
+        ]);
+      }
 
-    turn.unsubscribe();
-    this.activeTurns.delete(turn.sessionId);
-    this.lastSessionUsage.delete(turn.sessionId);
-    this.notifyTurnEnded(turn);
-    if (this.opts.pending?.clearConversation) {
-      this.opts.pending.clearConversation(turn.sessionId, reason);
-    } else {
-      this.opts.pending?.clear(reason);
-    }
+      turn.unsubscribe();
+      const isStillActive = this.activeTurns.get(turn.sessionId) === turn;
+      if (isStillActive) {
+        this.activeTurns.delete(turn.sessionId);
+        this.lastSessionUsage.delete(turn.sessionId);
+      }
+      this.notifyTurnEnded(turn);
+      if (isStillActive) {
+        if (this.opts.pending?.clearConversation) {
+          this.opts.pending.clearConversation(turn.sessionId, reason);
+        } else {
+          this.opts.pending?.clear(reason);
+        }
+      }
+    })();
+
+    return turn.cancelPromise;
   }
 
   private isMcpTool(name: string): boolean {

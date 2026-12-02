@@ -67,6 +67,24 @@ describe("fingerprintHistory & hashMessage", () => {
       fingerprintHistory([c, a]).fingerprint,
     );
   });
+
+  test("hashes URL and Uint8Array/Buffer media content distinctly", () => {
+    const urlA: SyncMessage = { role: "user", content: [{ type: "file", data: new URL("https://example.com/a.png") }] };
+    const urlB: SyncMessage = { role: "user", content: [{ type: "file", data: new URL("https://example.com/b.png") }] };
+    const urlA2: SyncMessage = { role: "user", content: [{ type: "file", data: new URL("https://example.com/a.png") }] };
+
+    expect(hashMessage(urlA)).toBe(hashMessage(urlA2));
+    expect(hashMessage(urlA)).not.toBe(hashMessage(urlB));
+    expect(fingerprintHistory([urlA]).fingerprint).not.toBe(fingerprintHistory([urlB]).fingerprint);
+
+    const bytesA: SyncMessage = { role: "user", content: [{ type: "file", data: new Uint8Array([1, 2, 3, 4]) }] };
+    const bytesB: SyncMessage = { role: "user", content: [{ type: "file", data: new Uint8Array([1, 2, 3, 5]) }] };
+    const bufA: SyncMessage = { role: "user", content: [{ type: "file", data: Buffer.from([1, 2, 3, 4]) }] };
+
+    expect(hashMessage(bytesA)).toBe(hashMessage(bufA));
+    expect(hashMessage(bytesA)).not.toBe(hashMessage(bytesB));
+    expect(fingerprintHistory([bytesA]).fingerprint).not.toBe(fingerprintHistory([bytesB]).fingerprint);
+  });
 });
 
 describe("classifySync", () => {
@@ -257,6 +275,50 @@ describe("SyncStore persistence & subagent cleanup", () => {
 
     const reloaded = new SyncStore(storePath);
     expect(reloaded.get("oc-ws1")?.agySessionId).toBe("agy-ws1");
+    expect(reloaded.get("oc-ws2")?.agySessionId).toBe("agy-ws2");
+  });
+
+  test("does not clobber sibling updates or resurrect sibling deletions of pre-existing entries", () => {
+    const dir = makeTempDir();
+    const storePath = join(dir, "preexisting-sync.json");
+
+    const ws1 = new SyncStore(storePath);
+    ws1.set(
+      makePrevState([{ role: "user", content: "v1" }], {
+        opencodeSessionId: "oc-shared",
+        agySessionId: "agy-v1",
+      }),
+    );
+    ws1.set(
+      makePrevState([{ role: "user", content: "to-delete" }], {
+        opencodeSessionId: "oc-del",
+        agySessionId: "agy-del",
+      }),
+    );
+
+    // ws2 loads pre-existing oc-shared (v1) and oc-del into memory.
+    const ws2 = new SyncStore(storePath);
+
+    // ws1 updates oc-shared to v2 and deletes oc-del on disk.
+    ws1.set(
+      makePrevState([{ role: "user", content: "v2" }], {
+        opencodeSessionId: "oc-shared",
+        agySessionId: "agy-v2",
+      }),
+    );
+    ws1.delete("oc-del");
+
+    // ws2 persists an unrelated session; it must not overwrite oc-shared or resurrect oc-del.
+    ws2.set(
+      makePrevState([{ role: "user", content: "from ws2" }], {
+        opencodeSessionId: "oc-ws2",
+        agySessionId: "agy-ws2",
+      }),
+    );
+
+    const reloaded = new SyncStore(storePath);
+    expect(reloaded.get("oc-shared")?.agySessionId).toBe("agy-v2");
+    expect(reloaded.get("oc-del")).toBeUndefined();
     expect(reloaded.get("oc-ws2")?.agySessionId).toBe("agy-ws2");
   });
 });

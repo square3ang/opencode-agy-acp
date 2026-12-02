@@ -103,6 +103,7 @@ You can pass optional settings under `plugins[].options` in `opencode.json`:
 | `compactDelegation` | `false` | Delegate OpenCode compaction directly to `/compact` |
 | `idleTimeoutMs` | `300000` | Idle timeout before reaping unused `agy acp` processes |
 | `debug` | `false` | Enable debug logging to stderr |
+| `includeDefaultCustomizations` | `false` | Pass `--include-default-customizations=true` to `agy acp` (default `false` for isolation) |
 
 ## Development
 

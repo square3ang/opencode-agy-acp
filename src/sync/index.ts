@@ -19,6 +19,12 @@ function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
+  if (value instanceof URL) {
+    return JSON.stringify(value.href);
+  }
+  if (value instanceof Uint8Array) {
+    return JSON.stringify(`bytes:${createHash("sha256").update(value).digest("hex")}`);
+  }
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalize(item)).join(",")}]`;
   }
@@ -108,9 +114,11 @@ export function classifySync(
   return { decision: "changed", deltaStartIndex: 0, fingerprint, messageHashes };
 }
 
+const MAX_PERSISTED_ENTRIES = 500;
+
 export class SyncStore {
   private readonly entries = new Map<string, SyncState>();
-  private readonly deletedKeys = new Set<string>();
+  private readonly dirtyKeys = new Set<string>();
   private readonly filePath?: string;
 
   constructor(filePath?: string) {
@@ -125,18 +133,18 @@ export class SyncStore {
   }
 
   set(state: SyncState): void {
-    this.deletedKeys.delete(state.opencodeSessionId);
     this.entries.set(state.opencodeSessionId, {
       ...state,
       messageHashes: [...state.messageHashes],
     });
+    this.dirtyKeys.add(state.opencodeSessionId);
     this.persist();
   }
 
   delete(opencodeSessionId: string): boolean {
     const removed = this.entries.delete(opencodeSessionId);
     if (removed) {
-      this.deletedKeys.add(opencodeSessionId);
+      this.dirtyKeys.add(opencodeSessionId);
       this.persist();
     }
     return removed;
@@ -149,14 +157,6 @@ export class SyncStore {
 
   list(): SyncState[] {
     return Array.from(this.entries.values());
-  }
-
-  clear(): void {
-    for (const id of this.entries.keys()) {
-      this.deletedKeys.add(id);
-    }
-    this.entries.clear();
-    this.persist();
   }
 
   private load(): void {
@@ -178,18 +178,13 @@ export class SyncStore {
     if (!this.filePath) return;
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true });
-    const data: Record<string, SyncState> = {};
-    // Merge existing on-disk entries written by sibling workspace instances.
+    let data: Record<string, SyncState> = {};
+    // Merge only keys modified by this instance over on-disk entries from sibling workspaces.
     if (existsSync(this.filePath)) {
       try {
         const existing = JSON.parse(readFileSync(this.filePath, "utf8")) as Record<string, SyncState>;
         for (const [id, state] of Object.entries(existing)) {
-          if (
-            !this.deletedKeys.has(id) &&
-            state &&
-            typeof state.agySessionId === "string" &&
-            Array.isArray(state.messageHashes)
-          ) {
+          if (state && typeof state.agySessionId === "string" && Array.isArray(state.messageHashes)) {
             data[id] = state;
           }
         }
@@ -197,12 +192,23 @@ export class SyncStore {
         // overwrite corrupt file
       }
     }
-    for (const [id, state] of this.entries) {
-      data[id] = state;
+    for (const id of this.dirtyKeys) {
+      const state = this.entries.get(id);
+      if (state) {
+        data[id] = state;
+      } else {
+        delete data[id];
+      }
+    }
+    const items = Object.entries(data);
+    if (items.length > MAX_PERSISTED_ENTRIES) {
+      items.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0));
+      data = Object.fromEntries(items.slice(0, MAX_PERSISTED_ENTRIES));
     }
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    writeFileSync(tmpPath, JSON.stringify(data), "utf8");
     renameSync(tmpPath, this.filePath);
+    this.dirtyKeys.clear();
   }
 }
 

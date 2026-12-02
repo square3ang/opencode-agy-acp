@@ -166,8 +166,7 @@ export class McpToolServer {
   private readonly version: string;
   private readonly token: string;
   private readonly debug: boolean;
-  private readonly toolsBySession = new Map<string, McpToolDefinition[]>();
-  private lastSessionId: string | undefined;
+  private tools: McpToolDefinition[] = [];
   private server: Server | null = null;
   private port: number | null = null;
 
@@ -179,42 +178,37 @@ export class McpToolServer {
     this.debug = options.debug ?? false;
   }
 
-  setTools(sessionId: string, tools: McpToolDefinition[]): void {
-    this.toolsBySession.set(sessionId, tools);
-    if (tools.length > 0 || this.lastSessionId === undefined) {
-      this.lastSessionId = sessionId;
-    }
+  setTools(_sessionId: string, tools: McpToolDefinition[]): void {
+    this.tools = tools;
   }
 
-  getTools(sessionId?: string): McpToolDefinition[] {
-    if (sessionId !== undefined) {
-      const exact = this.toolsBySession.get(sessionId);
-      if (exact) return exact;
-    }
-    if (this.lastSessionId !== undefined) {
-      const latest = this.toolsBySession.get(this.lastSessionId);
-      if (latest) return latest;
-    }
-    return [];
+  getTools(_sessionId?: string): McpToolDefinition[] {
+    return this.tools;
   }
 
-  clearTools(sessionId?: string): void {
-    if (sessionId === undefined) {
-      this.toolsBySession.clear();
-      this.lastSessionId = undefined;
-      return;
-    }
-    this.toolsBySession.delete(sessionId);
-    if (this.lastSessionId === sessionId) {
-      const remaining = Array.from(this.toolsBySession.keys());
-      this.lastSessionId = remaining[remaining.length - 1];
-    }
+  clearTools(_sessionId?: string): void {
+    this.tools = [];
   }
 
   async start(): Promise<void> {
     if (this.server) return;
     const server = createServer((req, res) => {
-      void this.handleRequest(req, res);
+      this.handleRequest(req, res).catch((err) => {
+        if (this.debug) {
+          console.error(
+            `[mcp-tools] unhandled error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (!res.headersSent && !res.writableEnded) {
+          this.writeJson(res, 500, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32603, message: "Internal error" },
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
     // Long-running OpenCode tools or permission prompts must not hit Node/Bun HTTP timeouts.
     server.requestTimeout = 0;
@@ -240,9 +234,11 @@ export class McpToolServer {
     if (!server) return;
     this.server = null;
     this.port = null;
-    await new Promise<void>((resolve) => {
+    const closePromise = new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    server.closeAllConnections?.();
+    await closePromise;
   }
 
   getUrl(): string {
@@ -250,10 +246,6 @@ export class McpToolServer {
       throw new Error("McpToolServer is not started");
     }
     return `http://127.0.0.1:${this.port}/mcp`;
-  }
-
-  getToken(): string {
-    return this.token;
   }
 
   getEnv(): Record<string, string> {
@@ -308,9 +300,9 @@ export class McpToolServer {
       return;
     }
 
-    let msg: JsonRpcRequest;
+    let rawMsg: unknown;
     try {
-      msg = JSON.parse(bodyText) as JsonRpcRequest;
+      rawMsg = JSON.parse(bodyText);
     } catch {
       this.writeJson(res, 400, {
         jsonrpc: "2.0",
@@ -320,15 +312,26 @@ export class McpToolServer {
       return;
     }
 
-    const { id, method, params } = msg;
-    if (typeof method !== "string") {
+    if (!isRecord(rawMsg) || typeof rawMsg.method !== "string") {
+      const reqId =
+        isRecord(rawMsg) &&
+        (typeof rawMsg.id === "string" || typeof rawMsg.id === "number")
+          ? rawMsg.id
+          : null;
       this.writeJson(res, 400, {
         jsonrpc: "2.0",
-        id: id ?? null,
+        id: reqId,
         error: { code: -32600, message: "Invalid Request" },
       });
       return;
     }
+
+    const id =
+      typeof rawMsg.id === "string" || typeof rawMsg.id === "number" || rawMsg.id === null
+        ? rawMsg.id
+        : undefined;
+    const method = rawMsg.method;
+    const params = isRecord(rawMsg.params) ? rawMsg.params : undefined;
 
     if (this.debug) {
       console.error(`[mcp-tools] ${method} id=${String(id ?? "notif")}`);

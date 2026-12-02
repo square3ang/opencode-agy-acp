@@ -12,18 +12,29 @@ process.stdin.on("end", () => {
     // Malformed stdin; fall through to fail-safe output.
   }
 
-  const failSafe = () => {
+  const writeAndExit = (out) => {
+    process.stdout.write(out, () => process.exit(0));
+  };
+
+  const failOpen = () => {
     const out =
       event && event.hookEventName === "PreToolUse"
         ? '{"decision":"allow"}\n'
         : "{}\n";
-    process.stdout.write(out);
-    process.exit(0);
+    writeAndExit(out);
+  };
+
+  const failClosed = () => {
+    const out =
+      event && event.hookEventName === "PreToolUse"
+        ? '{"decision":"deny","reason":"OpenCode hook bridge timed out or failed"}\n'
+        : "{}\n";
+    writeAndExit(out);
   };
 
   const socketPath = process.env.OPENCODE_AGY_HOOK_SOCK;
   if (!socketPath) {
-    failSafe();
+    failOpen();
     return;
   }
 
@@ -45,15 +56,14 @@ process.stdin.on("end", () => {
     socket.destroy();
     const trimmed = text.trim();
     if (!trimmed) {
-      failSafe();
+      failClosed();
       return;
     }
     try {
       JSON.parse(trimmed);
-      process.stdout.write(`${trimmed}\n`);
-      process.exit(0);
+      writeAndExit(`${trimmed}\n`);
     } catch {
-      failSafe();
+      failClosed();
     }
   };
 
@@ -81,7 +91,7 @@ process.stdin.on("end", () => {
     if (!settled) {
       settled = true;
       socket.destroy();
-      failSafe();
+      failClosed();
     }
   });
 
@@ -89,7 +99,7 @@ process.stdin.on("end", () => {
     if (!settled) {
       settled = true;
       socket.destroy();
-      failSafe();
+      failClosed();
     }
   });
 });

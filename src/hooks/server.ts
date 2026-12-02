@@ -54,6 +54,7 @@ export class HookServer {
   private readonly pending: PendingToolStore | undefined;
   private readonly handlers: HookEventHandlers;
   private readonly reminders = new Map<string, string[]>();
+  private readonly sockets = new Set<Socket>();
   private server: Server | null = null;
 
   constructor(options: HookServerOptions | (HookBridgeConfig & { pending?: PendingToolStore; handlers?: HookEventHandlers; serverName?: string })) {
@@ -64,10 +65,6 @@ export class HookServer {
     this.timeoutMs = options.timeoutMs ?? 300_000;
     this.pending = options.pending;
     this.handlers = options.handlers ?? {};
-  }
-
-  getSocketPath(): string {
-    return this.socketPath;
   }
 
   getEnv(): Record<string, string> {
@@ -126,6 +123,10 @@ export class HookServer {
     const server = this.server;
     if (!server) return;
     this.server = null;
+    for (const socket of this.sockets) {
+      socket.destroy();
+    }
+    this.sockets.clear();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
@@ -133,6 +134,10 @@ export class HookServer {
   }
 
   private handleConnection(socket: Socket): void {
+    this.sockets.add(socket);
+    socket.on("close", () => {
+      this.sockets.delete(socket);
+    });
     let buffer = "";
     socket.setEncoding("utf8");
 
@@ -200,25 +205,27 @@ export class HookServer {
     }
 
     try {
-      const response = await this.dispatch(event);
+      const response = await this.dispatch(event, socket);
       this.writeLine(socket, response);
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       if (this.debug) {
         console.error(
-          `[hook-server] handler error (${event.hookEventName ?? "unknown"}): ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          `[hook-server] handler error (${event.hookEventName ?? "unknown"}): ${message}`,
         );
       }
-      // Fail safe: PreToolUse must explicitly return allow/deny; others return {}.
+      // Fail closed on PreToolUse handler errors; other hooks return {}.
       const safe =
-        event.hookEventName === "PreToolUse" ? { decision: "allow" } : {};
+        event.hookEventName === "PreToolUse"
+          ? { decision: "deny", reason: `Hook handler error: ${message}` }
+          : {};
       this.writeLine(socket, safe);
     }
   }
 
   private async dispatch(
     event: RawHookPayload,
+    socket: Socket,
   ): Promise<Record<string, unknown>> {
     const hookName = event.hookEventName;
     if (this.debug) {
@@ -233,9 +240,9 @@ export class HookServer {
       case "PostToolUse":
         return this.handlePostToolUse(event);
       case "PostInvocation":
-        return this.handleInvocation(event, "post");
+        return this.handleInvocation(event, "post", socket);
       case "PreInvocation":
-        return this.handleInvocation(event, "pre");
+        return this.handleInvocation(event, "pre", socket);
       case "SessionStart":
         if (this.handlers.onSessionStart && event.conversationId) {
           await this.handlers.onSessionStart({
@@ -351,6 +358,7 @@ export class HookServer {
   private async handleInvocation(
     event: RawHookPayload,
     phase: "pre" | "post",
+    socket: Socket,
   ): Promise<Record<string, unknown>> {
     const conversationId = event.conversationId ?? "";
     const input: HookInvocationInput = {
@@ -358,15 +366,7 @@ export class HookServer {
       stepIdx: event.stepIdx,
     };
 
-    const steps: HookInjectedStep[] = [];
-
-    if (phase === "post") {
-      const queued = this.drainReminders(conversationId);
-      for (const text of queued) {
-        steps.push({ systemMessage: { systemMessage: text } });
-      }
-    }
-
+    const handlerSteps: HookInjectedStep[] = [];
     const handler =
       phase === "post"
         ? this.handlers.onPostInvocation
@@ -377,11 +377,20 @@ export class HookServer {
         for (const step of result.injectSteps) {
           const msg = step?.systemMessage?.systemMessage;
           if (typeof msg === "string" && msg.length > 0) {
-            steps.push({ systemMessage: { systemMessage: msg } });
+            handlerSteps.push({ systemMessage: { systemMessage: msg } });
           }
         }
       }
     }
+
+    const steps: HookInjectedStep[] = [];
+    if (phase === "post" && !socket.destroyed && socket.writable) {
+      const queued = this.drainReminders(conversationId);
+      for (const text of queued) {
+        steps.push({ systemMessage: { systemMessage: text } });
+      }
+    }
+    steps.push(...handlerSteps);
 
     if (steps.length === 0) {
       return {};

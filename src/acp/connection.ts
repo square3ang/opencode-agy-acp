@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServerConfig } from "../types.js";
 import { AcpRpcError } from "../language-model/errors.js";
 
@@ -70,12 +71,6 @@ export interface AcpSessionNewResult {
 }
 
 export interface AcpSessionLoadParams {
-  sessionId: string;
-  cwd: string;
-  mcpServers?: AcpMcpServerConfig[];
-}
-
-export interface AcpSessionResumeParams {
   sessionId: string;
   cwd: string;
   mcpServers?: AcpMcpServerConfig[];
@@ -208,17 +203,13 @@ export class AcpConnection {
   private proc: ChildProcessLike | null = null;
   private nextId = 1;
   private stdoutBuf = "";
+  private stdoutDecoder = new StringDecoder("utf8");
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly updateListeners = new Set<(params: AcpSessionUpdateParams) => void>();
   private closed = false;
-  private _agentCapabilities: AcpAgentCapabilities | undefined;
 
   constructor(options: AcpConnectionOptions) {
     this.opts = options;
-  }
-
-  get agentCapabilities(): AcpAgentCapabilities | undefined {
-    return this._agentCapabilities;
   }
 
   isAlive(): boolean {
@@ -228,6 +219,8 @@ export class AcpConnection {
   async start(): Promise<void> {
     if (this.proc) return;
     this.closed = false;
+    this.stdoutBuf = "";
+    this.stdoutDecoder = new StringDecoder("utf8");
 
     const binary = this.opts.agyBinary ?? "agy";
     // Native agy tools are disabled (tools: []); OpenCode enforces all tool permissions.
@@ -260,8 +253,18 @@ export class AcpConnection {
     });
     this.proc = proc;
 
+    proc.stdin?.on("error", (err) => {
+      this.log(`stdin error: ${err.message}`);
+    });
+
     proc.stdout?.on("data", (chunk: Buffer | string) => {
-      this.onStdoutData(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      const text = typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk);
+      if (text) this.onStdoutData(text);
+    });
+
+    proc.stdout?.on("end", () => {
+      const tail = this.stdoutDecoder.end();
+      if (tail) this.onStdoutData(tail);
     });
 
     proc.stderr?.on("data", (chunk: Buffer | string) => {
@@ -271,6 +274,8 @@ export class AcpConnection {
 
     proc.on("error", (err) => {
       this.log(`process error: ${err.message}`);
+      this.closed = true;
+      this.proc = null;
       this.failAllPending(err);
     });
 
@@ -284,17 +289,11 @@ export class AcpConnection {
 
   async initialize(params?: Partial<AcpInitializeParams>): Promise<AcpInitializeResult> {
     await this.start();
-    const result = await this.request<AcpInitializeResult>("initialize", {
+    return this.request<AcpInitializeResult>("initialize", {
       protocolVersion: params?.protocolVersion ?? 1,
       clientInfo: params?.clientInfo ?? { name: "agy-acp-opencode-provider", version: "0.1.0" },
       clientCapabilities: params?.clientCapabilities ?? {},
     });
-    this._agentCapabilities = result.agentCapabilities;
-    return result;
-  }
-
-  async authenticate(params: Record<string, unknown> = {}): Promise<unknown> {
-    return this.request("authenticate", params);
   }
 
   async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionNewResult> {
@@ -314,14 +313,6 @@ export class AcpConnection {
     });
   }
 
-  async sessionResume(params: AcpSessionResumeParams): Promise<unknown> {
-    return this.request("session/resume", {
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ?? [],
-    });
-  }
-
   async sessionPrompt(params: AcpSessionPromptParams): Promise<AcpSessionPromptResult> {
     return this.request<AcpSessionPromptResult>("session/prompt", {
       sessionId: params.sessionId,
@@ -332,14 +323,6 @@ export class AcpConnection {
 
   async sessionCancel(sessionId: string): Promise<void> {
     this.notify("session/cancel", { sessionId });
-  }
-
-  async sessionClose(sessionId: string): Promise<void> {
-    await this.request("session/close", { sessionId });
-  }
-
-  async sessionSetMode(sessionId: string, modeId: string): Promise<unknown> {
-    return this.request("session/set_mode", { sessionId, modeId });
   }
 
   async sessionSetConfigOption(
@@ -384,7 +367,13 @@ export class AcpConnection {
         entry.timer.unref?.();
       }
       this.pending.set(id, entry);
-      this.writeMessage(payload);
+      try {
+        this.writeMessage(payload);
+      } catch (err) {
+        this.pending.delete(id);
+        if (entry.timer) clearTimeout(entry.timer);
+        reject(err);
+      }
     });
   }
 
@@ -457,26 +446,34 @@ export class AcpConnection {
 
   private onStdoutData(chunk: string): void {
     this.stdoutBuf += chunk;
-    let newlineIdx = this.stdoutBuf.indexOf("\n");
+    let start = 0;
+    let newlineIdx = this.stdoutBuf.indexOf("\n", start);
     while (newlineIdx !== -1) {
-      const line = this.stdoutBuf.slice(0, newlineIdx).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(newlineIdx + 1);
+      const line = this.stdoutBuf.slice(start, newlineIdx).trim();
+      start = newlineIdx + 1;
       if (line) {
         this.handleLine(line);
       }
-      newlineIdx = this.stdoutBuf.indexOf("\n");
+      newlineIdx = this.stdoutBuf.indexOf("\n", start);
+    }
+    if (start > 0) {
+      this.stdoutBuf = this.stdoutBuf.slice(start);
     }
   }
 
   private handleLine(line: string): void {
     this.log(`<-- ${line}`);
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(line) as Record<string, unknown>;
+      parsed = JSON.parse(line);
     } catch {
       this.log(`ignoring non-JSON stdout line: ${line}`);
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
 
     const hasId = msg["id"] !== undefined && msg["id"] !== null;
     const method = typeof msg["method"] === "string" ? msg["method"] : undefined;
@@ -596,33 +593,3 @@ export function buildAgyEnv(opts: Pick<AcpConnectionOptions, "geminiHome" | "aut
   return env;
 }
 
-export interface AgyLoginResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}
-
-export async function runAgyLogin(
-  geminiHome: string,
-  agyBinary = "agy",
-): Promise<AgyLoginResult> {
-  const env = buildAgyEnv({ geminiHome });
-  return new Promise<AgyLoginResult>((resolve, reject) => {
-    const child = spawn(agyBinary, ["acp", "--login"], {
-      env,
-      stdio: ["inherit", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    });
-    child.on("error", reject);
-    child.on("exit", (code) => {
-      resolve({ exitCode: code ?? 1, stdout, stderr });
-    });
-  });
-}

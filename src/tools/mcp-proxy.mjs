@@ -119,7 +119,12 @@ function forwardLine(line) {
           }
           return;
         }
-        writeStdout(text);
+        if (hasId) {
+          writeStdout(text);
+        }
+      });
+      res.on("error", (err) => {
+        finishError(err instanceof Error ? err.message : String(err));
       });
       res.on("close", () => {
         if (!res.complete) {

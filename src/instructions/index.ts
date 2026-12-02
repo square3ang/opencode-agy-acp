@@ -32,7 +32,7 @@ export function ensureIsolatedGeminiHome(geminiHome: string): {
 
 function sanitizeAgentName(name: string): string {
   const trimmed = name.trim();
-  if (!trimmed || !/^[a-zA-Z0-9._-]+$/.test(trimmed) || trimmed.includes("..")) {
+  if (!trimmed || trimmed === "." || trimmed.includes("..") || !/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
     throw new Error(`Invalid agent name: ${JSON.stringify(name)}`);
   }
   return trimmed;

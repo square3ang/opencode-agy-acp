@@ -55,6 +55,16 @@ function makeStepKey(conversationId: string, stepIdx: number): string {
   return `${conversationId}\0${stepIdx}`;
 }
 
+const MAX_SETTLED_UNCLAIMED = 64;
+
+function hasNonEmptyArgs(args: Record<string, unknown> | undefined): boolean {
+  if (!args) return false;
+  for (const key of Object.keys(args)) {
+    if (key !== "toolSummary" && args[key] !== undefined) return true;
+  }
+  return false;
+}
+
 function makeFallbackKey(
   conversationId: string | undefined,
   toolName: string,
@@ -119,11 +129,6 @@ export class DefaultPendingToolStore implements PendingToolStore {
         if (waiterEntry && !waiterEntry.settled) {
           waiterEntry.aliases.add(fullCall.toolCallId);
           this.byId.set(fullCall.toolCallId, waiterEntry);
-          if (!waiterEntry.claimed) {
-            waiterEntry.call = fullCall;
-            this.byStep.set(stepKey, fullCall.toolCallId);
-            this.emitToolCall(fullCall);
-          }
           return waiterEntry.call;
         }
       }
@@ -152,6 +157,9 @@ export class DefaultPendingToolStore implements PendingToolStore {
           }
         }
       }
+      const incomingHash = hashArgs(fullCall.args);
+      const incomingHasArgs = hasNonEmptyArgs(fullCall.args);
+      const looseCandidates: PendingEntry[] = [];
       for (const waiterEntry of new Set(this.byId.values())) {
         if (
           !waiterEntry.settled &&
@@ -163,10 +171,21 @@ export class DefaultPendingToolStore implements PendingToolStore {
             waiterEntry.call.conversationId === undefined ||
             waiterEntry.call.conversationId === fullCall.conversationId)
         ) {
-          waiterEntry.aliases.add(fullCall.toolCallId);
-          this.byId.set(fullCall.toolCallId, waiterEntry);
-          return waiterEntry.call;
+          if (hashArgs(waiterEntry.call.args) === incomingHash) {
+            waiterEntry.aliases.add(fullCall.toolCallId);
+            this.byId.set(fullCall.toolCallId, waiterEntry);
+            return waiterEntry.call;
+          }
+          if (!incomingHasArgs || !hasNonEmptyArgs(waiterEntry.call.args)) {
+            looseCandidates.push(waiterEntry);
+          }
         }
+      }
+      if (looseCandidates.length === 1) {
+        const waiterEntry = looseCandidates[0]!;
+        waiterEntry.aliases.add(fullCall.toolCallId);
+        this.byId.set(fullCall.toolCallId, waiterEntry);
+        return waiterEntry.call;
       }
     }
 
@@ -215,7 +234,13 @@ export class DefaultPendingToolStore implements PendingToolStore {
 
     return new Promise<PendingToolResult>((resolve, reject) => {
       const onAbort = () => {
-        reject(toAbortError(effectiveSignal.reason));
+        const abortErr = toAbortError(effectiveSignal.reason);
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.reject(abortErr);
+          this.cleanupEntry(entry);
+        }
+        reject(abortErr);
       };
       effectiveSignal.addEventListener("abort", onAbort, { once: true });
 
@@ -253,6 +278,8 @@ export class DefaultPendingToolStore implements PendingToolStore {
     entry.resolve(result);
     if (entry.claimed) {
       this.cleanupEntry(entry);
+    } else if (this.byId.size > MAX_SETTLED_UNCLAIMED) {
+      this.evictSettledUnclaimed();
     }
     return true;
   }
@@ -281,6 +308,8 @@ export class DefaultPendingToolStore implements PendingToolStore {
     entry.reject(error instanceof Error ? error : new Error(String(error)));
     if (entry.claimed) {
       this.cleanupEntry(entry);
+    } else if (this.byId.size > MAX_SETTLED_UNCLAIMED) {
+      this.evictSettledUnclaimed();
     }
     return true;
   }
@@ -406,24 +435,34 @@ export class DefaultPendingToolStore implements PendingToolStore {
         key.args,
       );
       const queue = this.byFallback.get(fallbackKey);
-      while (queue && queue.length > 0) {
-        const id = queue.shift()!;
-        const entry = this.byId.get(id);
-        if (entry && !entry.claimed) {
-          if (queue.length === 0) {
-            this.byFallback.delete(fallbackKey);
+      if (queue) {
+        for (let i = 0; i < queue.length; i++) {
+          const id = queue[i]!;
+          const entry = this.byId.get(id);
+          if (!entry) {
+            queue.splice(i, 1);
+            i--;
+            continue;
           }
-          return entry;
+          if (!entry.claimed) {
+            queue.splice(i, 1);
+            if (queue.length === 0) {
+              this.byFallback.delete(fallbackKey);
+            }
+            return entry;
+          }
+        }
+        if (queue.length === 0) {
+          this.byFallback.delete(fallbackKey);
         }
       }
-      if (queue && queue.length === 0) {
-        this.byFallback.delete(fallbackKey);
-      }
 
-      // Final fallback: agy executes MCP tools sequentially per conversation, so if args
-      // normalization differed slightly between ACP tool_call and HTTP MCP tools/call,
-      // match the oldest unclaimed entry for the same (conversationId, toolName).
-      for (const entry of this.byId.values()) {
+      // Secondary fallback: match by exact args hash across undefined conversationId, or
+      // allow args-less matching only when at least one side lacks args and a single entry matches.
+      const keyHash = hashArgs(key.args);
+      const keyHasArgs = hasNonEmptyArgs(key.args);
+      const looseCandidates: PendingEntry[] = [];
+      for (const entry of new Set(this.byId.values())) {
         if (
           !entry.claimed &&
           entry.call.toolName === key.toolName &&
@@ -431,8 +470,16 @@ export class DefaultPendingToolStore implements PendingToolStore {
             entry.call.conversationId === undefined ||
             entry.call.conversationId === key.conversationId)
         ) {
-          return entry;
+          if (hashArgs(entry.call.args) === keyHash) {
+            return entry;
+          }
+          if (!keyHasArgs || !hasNonEmptyArgs(entry.call.args)) {
+            looseCandidates.push(entry);
+          }
         }
+      }
+      if (looseCandidates.length === 1) {
+        return looseCandidates[0];
       }
     }
 
@@ -463,6 +510,22 @@ export class DefaultPendingToolStore implements PendingToolStore {
           this.byFallback.delete(entry.fallbackKey);
         }
       }
+    }
+  }
+
+  private evictSettledUnclaimed(): void {
+    const settledUnclaimed: PendingEntry[] = [];
+    const seen = new Set<PendingEntry>();
+    for (const entry of this.byId.values()) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      if (entry.settled && !entry.claimed) {
+        settledUnclaimed.push(entry);
+      }
+    }
+    const excess = settledUnclaimed.length - MAX_SETTLED_UNCLAIMED;
+    for (let i = 0; i < excess; i++) {
+      this.cleanupEntry(settledUnclaimed[i]!);
     }
   }
 

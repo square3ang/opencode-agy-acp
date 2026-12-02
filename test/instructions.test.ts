@@ -87,6 +87,22 @@ describe("ensureIsolatedGeminiHome & writeAgentFile", () => {
         prompt: "nope",
       }),
     ).toThrow(/Invalid agent name/);
+
+    expect(() =>
+      writeAgentFile(geminiHome, {
+        name: ".",
+        description: "bad",
+        prompt: "nope",
+      }),
+    ).toThrow(/Invalid agent name/);
+
+    expect(() =>
+      writeAgentFile(geminiHome, {
+        name: "..",
+        description: "bad",
+        prompt: "nope",
+      }),
+    ).toThrow(/Invalid agent name/);
   });
 });
 

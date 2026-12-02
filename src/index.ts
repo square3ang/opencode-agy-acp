@@ -9,7 +9,6 @@ import type {
   AgentPromptSpec,
   AgyProviderConfig,
   InstructionEntry,
-  InstructionState,
   SyncMessage,
 } from "./types.js";
 import {
@@ -174,7 +173,6 @@ interface SessionRuntimeState {
   launchKey?: string;
   instructions: Record<string, string>;
   instructionHashes: Record<string, string>;
-  instructionState: InstructionState;
   pendingReminder?: string;
 }
 
@@ -279,10 +277,13 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     // Preload cached OpenCode tool definitions so tools/list is never empty
     // if agy acp connects before the first session context hook fires.
     const toolsCachePath = join(config.geminiHome, "opencode-tools-cache.json");
+    let lastToolsCacheJson: string | undefined;
     if (existsSync(toolsCachePath)) {
       try {
-        const cached = JSON.parse(readFileSync(toolsCachePath, "utf8")) as McpToolDefinition[];
+        const raw = readFileSync(toolsCachePath, "utf8");
+        const cached = JSON.parse(raw) as McpToolDefinition[];
         if (Array.isArray(cached) && cached.length > 0) {
+          lastToolsCacheJson = raw;
           mcpServer.setTools("__cached__", cached);
           for (const t of cached) {
             if (t && typeof t.name === "string" && t.name.trim()) knownEagerTools.add(t.name);
@@ -301,8 +302,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     const sessionHasReadTool = new Map<string, boolean>();
     const agyToOpencodeSession = new Map<string, string>();
     const bridgedReadResults = new Map<string, string>();
-    let lastActiveSessionId: string | undefined;
     let lastActiveAgent: string | undefined;
+
+    const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void => {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > max) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+    };
 
     const bridgedReadKey = (conversationId: string, toolCallId: string, stepIdx?: number): string =>
       toolCallId ? `id:${toolCallId}` : `step:${conversationId}:${String(stepIdx ?? "")}`;
@@ -312,9 +321,9 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
       action: string,
       args?: Record<string, unknown>,
     ): Promise<{ allowed: boolean; reason?: string }> => {
-      const ocSessionId = agyToOpencodeSession.get(conversationId) ?? lastActiveSessionId;
+      const ocSessionId = agyToOpencodeSession.get(conversationId);
       if (!ocSessionId) {
-        return { allowed: true };
+        return { allowed: false, reason: "Unknown OpenCode session" };
       }
       const state = sessionStates.get(ocSessionId);
       try {
@@ -381,7 +390,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               };
             }
 
-            const ocSessionId = agyToOpencodeSession.get(input.conversationId) ?? lastActiveSessionId;
+            const ocSessionId = agyToOpencodeSession.get(input.conversationId);
             const canBridgeRead = ocSessionId
               ? (sessionHasReadTool.get(ocSessionId) ?? knownEagerTools.has("read"))
               : false;
@@ -417,9 +426,11 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 };
               }
               if (formatted !== undefined) {
-                bridgedReadResults.set(
+                setBounded(
+                  bridgedReadResults,
                   bridgedReadKey(input.conversationId, input.toolCall.id, input.stepIdx),
                   formatted,
+                  100,
                 );
               }
               return { decision: "allow" };
@@ -604,7 +615,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               }, 15_000);
               const onChunk = (chunk: Buffer) => {
                 output += chunk.toString("utf8");
-                const match = output.match(/https:\/\/accounts\.google\.com\/\S+/);
+                const match = output.match(/https:\/\/accounts\.google\.com\/\S+(?=\s)/);
                 if (match) {
                   clearTimeout(timer);
                   child.stdout?.off("data", onChunk);
@@ -637,6 +648,11 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               mode: "code" as const,
               callback: async (code: string) => {
                 clearTimeout(abandonTimer);
+                if (child.exitCode !== null || child.signalCode !== null) {
+                  throw new Error(
+                    `agy acp --login process already exited (code=${child.exitCode}, signal=${child.signalCode})`,
+                  );
+                }
                 let tail = "";
                 const collect = (c: Buffer) => {
                   tail += c.toString("utf8");
@@ -645,11 +661,32 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 child.stderr?.on("data", collect);
 
                 await new Promise<void>((resolve, reject) => {
-                  child.once("error", reject);
-                  child.once("exit", (exitCode) => {
+                  const timer = setTimeout(() => {
+                    child.kill();
+                    reject(
+                      new Error(`Timed out waiting for agy acp --login to complete. Output: ${tail.trim()}`),
+                    );
+                  }, 60_000);
+                  const cleanup = () => {
+                    clearTimeout(timer);
+                    child.stdout?.off("data", collect);
+                    child.stderr?.off("data", collect);
+                    child.off("error", onError);
+                    child.off("exit", onExit);
+                    child.stdin?.off("error", onError);
+                  };
+                  const onError = (err: Error) => {
+                    cleanup();
+                    reject(err);
+                  };
+                  const onExit = (exitCode: number | null) => {
+                    cleanup();
                     if (exitCode === 0) resolve();
                     else reject(new Error(tail.trim() || `agy acp --login exited with code ${exitCode}`));
-                  });
+                  };
+                  child.once("error", onError);
+                  child.once("exit", onExit);
+                  child.stdin?.once("error", onError);
                   child.stdin?.write(`${code.trim()}\n`);
                   child.stdin?.end();
                 });
@@ -680,9 +717,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         async (input) => {
           const sessionId = String(input.sessionID);
           const agent = input.agent ? String(input.agent) : undefined;
-          lastActiveSessionId = sessionId;
           if (agent) lastActiveAgent = agent;
-          sessionHasReadTool.set(sessionId, "read" in input.tools);
+          setBounded(sessionHasReadTool, sessionId, "read" in input.tools, 200);
 
           const toolDefs: McpToolDefinition[] = Object.entries(input.tools).map(([name, def]) => ({
             name,
@@ -702,12 +738,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             if (addedEager) {
               installMcpConfig(config.geminiHome, { eagerTools: Array.from(knownEagerTools) });
             }
-            try {
-              const cacheTmp = `${toolsCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-              writeFileSync(cacheTmp, JSON.stringify(toolDefs), "utf8");
-              renameSync(cacheTmp, toolsCachePath);
-            } catch {
-              // best-effort cache
+            const cacheJson = JSON.stringify(toolDefs);
+            if (cacheJson !== lastToolsCacheJson) {
+              try {
+                const cacheTmp = `${toolsCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+                writeFileSync(cacheTmp, cacheJson, "utf8");
+                renameSync(cacheTmp, toolsCachePath);
+                lastToolsCacheJson = cacheJson;
+              } catch {
+                // best-effort cache
+              }
             }
           }
 
@@ -745,27 +785,26 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             const reminder = prevSync?.instructionHashes
               ? diffTurnRemindersFromHashes(prevSync.instructionHashes, trackedEntries)
               : null;
-            sessionStates.set(sessionId, {
+            setBounded(
+              sessionStates,
               sessionId,
-              agent,
-              launchKey,
-              instructions: nextInstructions,
-              instructionHashes: nextHashes,
-              instructionState: {
+              {
+                sessionId,
                 agent,
-                entries: nextInstructions,
-                pendingReminders: [],
+                launchKey,
+                instructions: nextInstructions,
+                instructionHashes: nextHashes,
+                pendingReminder: reminder ?? undefined,
               },
-              pendingReminder: reminder ?? undefined,
-            });
+              200,
+            );
           } else {
             const reminder = diffTurnRemindersFromHashes(existing.instructionHashes, trackedEntries);
             existing.agent = agent;
             existing.launchKey = launchKey;
             existing.instructions = nextInstructions;
             existing.instructionHashes = nextHashes;
-            existing.instructionState.agent = agent;
-            existing.instructionState.entries = nextInstructions;
+            setBounded(sessionStates, sessionId, existing, 200);
             if (reminder) {
               existing.pendingReminder = existing.pendingReminder
                 ? `${existing.pendingReminder}\n\n${reminder}`
@@ -899,10 +938,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             if (isToolResultTurn && prevSync && loadedAgySessions.has(prevSync.agySessionId)) {
               agySessionId = prevSync.agySessionId;
               continueSession = true;
-            } else if (
-              prevSync &&
-              (classified.decision === "continue" || classified.decision === "catch-up")
-            ) {
+            } else if (prevSync && classified.decision === "continue") {
               agySessionId = prevSync.agySessionId;
               if (!loadedAgySessions.has(agySessionId)) {
                 try {
@@ -928,6 +964,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               if (continueSession && state?.pendingReminder) {
                 reminder = state.pendingReminder;
                 state.pendingReminder = undefined;
+                hookServer.clearReminders(agySessionId);
               }
             } else {
               const created = await conn.sessionNew({
@@ -936,14 +973,21 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               });
               agySessionId = created.sessionId;
               loadedAgySessions.add(agySessionId);
-              if (state) {
-                const entries: InstructionEntry[] = Object.entries(state.instructions).map(
-                  ([key, text]) => ({ key, text }),
-                );
-                const built = buildInitialContext(entries);
-                if (built) initialContext = built;
-                state.pendingReminder = undefined;
-              }
+            }
+
+            if (!continueSession && state) {
+              const entries: InstructionEntry[] = Object.entries(state.instructions).map(
+                ([key, text]) => ({ key, text }),
+              );
+              const built = buildInitialContext(entries);
+              if (built) initialContext = built;
+              state.pendingReminder = undefined;
+              hookServer.clearReminders(agySessionId);
+            }
+
+            if (prevSync && prevSync.agySessionId !== agySessionId) {
+              hookServer.clearReminders(prevSync.agySessionId);
+              agyToOpencodeSession.delete(prevSync.agySessionId);
             }
 
             // If a previous ACP session for this conversation still has a suspended turn
@@ -1038,6 +1082,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           if (config.compactDelegation && synced) {
             const cwd = String(ctx.location.directory);
             const conn = await processManager.acquire({ cwd, agent: synced.agent });
+            processManager.markActive(cwd, synced.agent, true, conn);
+            agyToOpencodeSession.set(synced.agySessionId, sessionId);
             const chunks: string[] = [];
             const unsubscribe = conn.onSessionUpdate((params) => {
               if (params.sessionId !== synced.agySessionId) return;
@@ -1051,16 +1097,31 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               }
             });
             try {
+              const loaded = getLoadedSessions(conn);
+              if (!loaded.has(synced.agySessionId)) {
+                await conn.sessionLoad({
+                  sessionId: synced.agySessionId,
+                  cwd,
+                  mcpServers: [],
+                });
+                loaded.add(synced.agySessionId);
+              }
               await conn.sessionPrompt({
                 sessionId: synced.agySessionId,
                 prompt: [{ type: "text", text: "/compact" }],
               });
             } finally {
               unsubscribe();
+              processManager.markActive(cwd, synced.agent, false, conn);
             }
             hookServer.clearReminders(synced.agySessionId);
+            agyToOpencodeSession.delete(synced.agySessionId);
             syncStore.delete(sessionId);
             getLoadedSessions(conn).delete(synced.agySessionId);
+            const state = sessionStates.get(sessionId);
+            if (state) {
+              state.pendingReminder = undefined;
+            }
             input.result = {
               summary: chunks.join("").trim() || "Session compacted via agy /compact.",
             };
@@ -1071,6 +1132,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           // let OpenCode summarize on the active session, then force a fresh ACP session next turn.
           if (synced) {
             hookServer.clearReminders(synced.agySessionId);
+            agyToOpencodeSession.delete(synced.agySessionId);
             syncStore.delete(sessionId);
             await cancelSessionAcrossModels(synced.agySessionId, "compacted");
           }

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { APICallError, type LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { APICallError, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import {
   AcpConnection,
   AcpProcessManager,
@@ -16,6 +16,7 @@ import {
 import {
   AcpRpcError,
   AgyLanguageModel,
+  formatPromptToAcpContent,
   isRetryableAcpError,
   mapAcpError,
   type AcpRecordedEvent,
@@ -1006,5 +1007,385 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     finishPrompt({ stopReason: "end_turn" });
     const resumeParts = await collectStream(t1Resume.stream);
     expect(resumeParts.some((p) => p.type === "text-delta" && p.delta === "Disabled.")).toBe(true);
+  });
+});
+
+describe("formatPromptToAcpContent replay budget", () => {
+  test("short replay under budget is byte-for-byte identical to full concatenation", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "Ignored when initialContext is provided" },
+      { role: "user", content: [{ type: "text", text: "First question" }] },
+      { role: "assistant", content: [{ type: "text", text: "First answer" }] },
+      { role: "user", content: [{ type: "text", text: "Second question" }] },
+    ];
+
+    const content = formatPromptToAcpContent(prompt, {
+      initialContext: "Session setup context",
+      reminder: "Stay concise",
+      lastTurnOnly: false,
+      maxReplayBytes: 4096,
+    });
+
+    expect(content).toEqual([
+      {
+        type: "text",
+        text: [
+          "Session setup context",
+          "First question",
+          "[Assistant]\nFirst answer",
+          "Second question",
+          "Stay concise",
+        ].join("\n\n"),
+      },
+    ]);
+  });
+
+  test("oversized replay stays within byte budget, drops oldest history first, and preserves latest user turn verbatim", () => {
+    const latestUser = "LATEST_USER_TURN: please fix 한글 bug 🚀 exactly intact";
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "OLD_TURN_1 " + "a".repeat(200) }] },
+      { role: "assistant", content: [{ type: "text", text: "OLD_REPLY_1 " + "b".repeat(200) }] },
+      { role: "user", content: [{ type: "text", text: "MID_TURN_2 " + "c".repeat(200) }] },
+      { role: "assistant", content: [{ type: "text", text: "MID_REPLY_2 " + "d".repeat(200) }] },
+      { role: "user", content: [{ type: "text", text: "RECENT_TURN_3 " + "e".repeat(80) }] },
+      { role: "assistant", content: [{ type: "text", text: "RECENT_REPLY_3 " + "f".repeat(80) }] },
+      { role: "user", content: [{ type: "text", text: latestUser }] },
+    ];
+
+    const maxReplayBytes = 500;
+    const content = formatPromptToAcpContent(prompt, {
+      initialContext: "Short initial context",
+      lastTurnOnly: false,
+      maxReplayBytes,
+    });
+
+    expect(content).toHaveLength(1);
+    const text = content[0]!.type === "text" ? (content[0]!.text ?? "") : "";
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(maxReplayBytes);
+    expect(text).toStartWith("Short initial context");
+    expect(text).toContain("[... earlier conversation omitted ...]");
+    expect(text).not.toContain("OLD_TURN_1");
+    expect(text).not.toContain("OLD_REPLY_1");
+    expect(text).toContain("RECENT_REPLY_3");
+    expect(text).toEndWith(latestUser);
+  });
+
+  test("huge initialContext cannot crowd out the latest user turn", () => {
+    const latestUser = "FINAL_USER_MESSAGE: must survive huge context";
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Earlier turn" }] },
+      { role: "assistant", content: [{ type: "text", text: "Earlier reply" }] },
+      { role: "user", content: [{ type: "text", text: latestUser }] },
+    ];
+
+    const maxReplayBytes = 600;
+    const hugeContext = "CTX_START " + "한".repeat(1000) + " CTX_END";
+    const content = formatPromptToAcpContent(prompt, {
+      initialContext: hugeContext,
+      lastTurnOnly: false,
+      maxReplayBytes,
+    });
+
+    expect(content).toHaveLength(1);
+    const text = content[0]!.type === "text" ? (content[0]!.text ?? "") : "";
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(maxReplayBytes);
+    expect(text).toStartWith("CTX_START");
+    expect(text).toContain("[... context truncated ...]");
+    expect(text).toContain("Earlier reply");
+    expect(text).toEndWith(latestUser);
+  });
+});
+
+describe("ponytail-audit fixes (stream, connection, manager)", () => {
+  test("cancelTurn race does not delete replacement turn and shares cancelPromise", async () => {
+    let finishTurn1!: () => void;
+    let finishTurn2!: () => void;
+    let promptNum = 0;
+    let emitUpdate: (p: AcpSessionUpdateParams) => void = () => {};
+
+    const transport: AcpStreamTransport = {
+      sessionPrompt() {
+        promptNum++;
+        if (promptNum === 1) {
+          return new Promise((resolve) => {
+            finishTurn1 = () => resolve({ stopReason: "cancelled" });
+          });
+        }
+        return new Promise((resolve) => {
+          finishTurn2 = () => resolve({ stopReason: "end_turn" });
+        });
+      },
+      async sessionCancel() {
+        // Turn 1 settles asynchronously after cancel starts.
+        setTimeout(() => finishTurn1?.(), 20);
+      },
+      onSessionUpdate(fn) {
+        emitUpdate = fn;
+        return () => {};
+      },
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      cancelDrainTimeoutMs: 50,
+      resolveSession: () => ({ transport, sessionId: "sess-race" }),
+    });
+
+    const first = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+    });
+
+    // Start cancelling turn 1, then immediately start turn 2 which also calls cancelTurn(turn1).
+    const cancel1 = model.cancelSession("sess-race", "manual");
+    const second = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+    });
+    await cancel1;
+
+    // Turn 1 stream should have closed cleanly without hanging.
+    const firstParts = await collectStream(first.stream);
+    expect(firstParts.some((p) => p.type === "stream-start")).toBe(true);
+
+    // Turn 2 must still be active and receive updates + finish cleanly.
+    emitUpdate({
+      sessionId: "sess-race",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Turn 2 ok" } },
+    });
+    finishTurn2();
+    const secondParts = await collectStream(second.stream);
+    expect(secondParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe(
+      "Turn 2 ok",
+    );
+  });
+
+  test("notifyInterceptedToolCall during cancel does not enqueue and cancelSession closes stream", async () => {
+    let finishPrompt!: () => void;
+    const transport: AcpStreamTransport = {
+      sessionPrompt: () =>
+        new Promise((resolve) => {
+          finishPrompt = () => resolve({ stopReason: "cancelled" });
+        }),
+      async sessionCancel() {
+        setTimeout(() => finishPrompt(), 15);
+      },
+      onSessionUpdate: () => () => {},
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      cancelDrainTimeoutMs: 50,
+      resolveSession: () => ({ transport, sessionId: "sess-cancel-close" }),
+    });
+
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+    });
+
+    const cancelPromise = model.cancelSession("sess-cancel-close", "stop");
+    // Must not throw or enqueue while cancelling.
+    model.notifyInterceptedToolCall({
+      toolCallId: "tc-during-cancel",
+      toolName: "read",
+      args: { path: "x" },
+      conversationId: "sess-cancel-close",
+      status: "pending",
+    });
+
+    const parts = await collectStream(stream);
+    await cancelPromise;
+    expect(parts.some((p) => p.type === "tool-call")).toBe(false);
+  });
+
+  test("pre-aborted doStream calls onTurnEnd and returns closed stream without firing session/prompt", async () => {
+    let promptCalls = 0;
+    let turnEnds = 0;
+    const transport: AcpStreamTransport = {
+      sessionPrompt: async () => {
+        promptCalls++;
+        return { stopReason: "end_turn" };
+      },
+      async sessionCancel() {},
+      onSessionUpdate: () => () => {},
+    };
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      resolveSession: () => ({
+        transport,
+        sessionId: "sess-preabort",
+        onTurnEnd: () => {
+          turnEnds++;
+        },
+      }),
+    });
+
+    const ac = new AbortController();
+    ac.abort();
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Should not send" }] }],
+      abortSignal: ac.signal,
+    });
+    const parts = await collectStream(stream);
+
+    expect(promptCalls).toBe(0);
+    expect(turnEnds).toBe(1);
+    const errPart = parts.find((p) => p.type === "error");
+    expect(errPart?.type).toBe("error");
+    if (errPart?.type === "error") {
+      expect((errPart.error as Error).name).toBe("AbortError");
+    }
+  });
+
+  test("AcpConnection decodes split UTF-8 chunks, ignores null JSON line, and marks dead on proc error", async () => {
+    let child!: FakeAcpChild;
+    const spawnProcess: AcpSpawnFn = () => {
+      child = new FakeAcpChild((req, send) => {
+        if (req.method === "initialize") {
+          // Emit a null JSON line first (must not crash), then split a multi-byte UTF-8 response across chunks.
+          child.stdout.write("null\n");
+          const json = JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { protocolVersion: 1, agentInfo: { name: "한글🚀" } },
+          }) + "\n";
+          const buf = Buffer.from(json, "utf8");
+          const splitAt = buf.indexOf(Buffer.from("한", "utf8")) + 1; // mid-character split!
+          child.stdout.write(buf.subarray(0, splitAt));
+          child.stdout.write(buf.subarray(splitAt));
+        } else if (req.method === "session/new") {
+          send({ jsonrpc: "2.0", id: req.id, result: { sessionId: "s1" } });
+        }
+      });
+      return child;
+    };
+
+    const conn = new AcpConnection({
+      cwd: "/tmp/project",
+      geminiHome: "/tmp/gemini-home",
+      spawnProcess,
+    });
+    const init = await conn.initialize();
+    expect(init.agentInfo?.name).toBe("한글🚀");
+    expect(conn.isAlive()).toBe(true);
+
+    // Emit process error -> must mark connection dead and reject pending requests.
+    const pendingReq = conn.request("session/prompt", { sessionId: "s1", prompt: [] });
+    child.emit("error", new Error("spawn ENOENT"));
+    await expect(pendingReq).rejects.toThrow("spawn ENOENT");
+    expect(conn.isAlive()).toBe(false);
+  });
+
+  test("AcpProcessManager cleans up child on initialize failure and markActive ignores stale connection", async () => {
+    const children: FakeAcpChild[] = [];
+    let attempt = 0;
+
+    const spawnProcess: AcpSpawnFn = () => {
+      attempt++;
+      const currentAttempt = attempt;
+      const child = new FakeAcpChild((req, send) => {
+        if (req.method === "initialize") {
+          if (currentAttempt === 1) {
+            send({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "init failed" } });
+          } else {
+            send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+          }
+        }
+      });
+      children.push(child);
+      return child;
+    };
+
+    const manager = new AcpProcessManager({
+      config: {
+        geminiHome: "/tmp/gemini-home",
+        agyBinary: "agy",
+        autoCompactOverride: "95%",
+        idleTimeoutMs: 1000,
+        debug: false,
+        includeDefaultCustomizations: false,
+      },
+      spawnProcess,
+      reapIntervalMs: 60_000,
+    });
+
+    // 1st acquire fails initialize -> must close/kill spawned child and not pool it.
+    await expect(manager.acquire({ cwd: "/tmp/p", agent: "build", launchKey: "v1" })).rejects.toThrow(
+      "init failed",
+    );
+    expect(manager.size).toBe(0);
+    // Child stdin ended / closed during cleanup.
+    expect(children[0]!.stdin.writableEnded).toBe(true);
+
+    // 2nd acquire succeeds (v1), then replaced by v2 while v1 was idle.
+    const cOld = await manager.acquire({ cwd: "/tmp/p", agent: "build", launchKey: "v1" });
+    const cNew = await manager.acquire({ cwd: "/tmp/p", agent: "build", launchKey: "v2" });
+    expect(cNew).not.toBe(cOld);
+
+    // Mark cNew active, then call markActive(false, cOld) -> must NOT decrement cNew.inUse!
+    manager.markActive("/tmp/p", "build", true, cNew);
+    manager.markActive("/tmp/p", "build", false, cOld);
+    const reaped = await manager.reapIdle(Date.now() + 5000);
+    expect(reaped).toBe(0);
+    expect(cNew.isAlive()).toBe(true);
+
+    await manager.disposeAll();
+  });
+
+  test("formatPromptToAcpContent rejects https/non-base64 image URLs and scopes lastTurnOnly accurately", () => {
+    // Image URL filtering: https:// and non-base64 data: rejected; base64 data: accepted.
+    const imgContent = formatPromptToAcpContent(
+      [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Check images" },
+            { type: "file", mediaType: "image/png", data: "https://example.com/a.png" },
+            { type: "file", mediaType: "image/svg+xml", data: "data:image/svg+xml,%3Csvg%3E" },
+            {
+              type: "file",
+              mediaType: "image/png",
+              data: "data:image/png;charset=utf-8;base64,QUJD",
+            },
+          ],
+        },
+      ],
+      { lastTurnOnly: true },
+    );
+    expect(imgContent).toEqual([
+      { type: "text", text: "Check images" },
+      { type: "image", mimeType: "image/png", data: "QUJD" },
+    ]);
+
+    // lastTurnOnly with trailing tool result must NOT walk back to earlier user or leading system.
+    const toolTail = formatPromptToAcpContent(
+      [
+        { role: "system", content: "RAW_SYSTEM_PROMPT" },
+        { role: "user", content: [{ type: "text", text: "EARLIER_USER" }] },
+        { role: "assistant", content: [{ type: "text", text: "Calling tool" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-1",
+              toolName: "read",
+              output: { type: "text", value: "file-body" },
+            },
+          ],
+        },
+      ],
+      { lastTurnOnly: true },
+    );
+    expect(toolTail).toEqual([{ type: "text", text: "[Tool result: read] file-body" }]);
+
+    // lastTurnOnly on [system, user] must NOT include leading raw system prompt.
+    const sysUser = formatPromptToAcpContent(
+      [
+        { role: "system", content: "RAW_SYSTEM_PROMPT" },
+        { role: "user", content: [{ type: "text", text: "ONLY_USER" }] },
+      ],
+      { lastTurnOnly: true },
+    );
+    expect(sysUser).toEqual([{ type: "text", text: "ONLY_USER" }]);
   });
 });

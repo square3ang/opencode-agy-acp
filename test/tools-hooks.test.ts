@@ -223,6 +223,104 @@ describe("PendingToolStore", () => {
     expect((await wait).output).toBe("hi");
     expect(store.size()).toBe(0);
   });
+
+  test("AbortSignal cleans up pending entry without leaking", async () => {
+    const store = createPendingToolStore();
+    store.before({
+      toolCallId: "tc-sig",
+      toolName: "shell",
+      args: { command: "sleep 10" },
+      conversationId: "conv-sig",
+      stepIdx: 1,
+    });
+    const ac = new AbortController();
+    const wait = store.waitForResult({ conversationId: "conv-sig", stepIdx: 1 }, ac.signal);
+    expect(store.size()).toBe(1);
+
+    ac.abort(new Error("cancelled by client"));
+    await expect(wait).rejects.toThrow("cancelled by client");
+    expect(store.size()).toBe(0);
+    expect(store.hasPending()).toBe(false);
+    expect(store.get("tc-sig")).toBeUndefined();
+  });
+
+  test("concurrent same-tool calls without stepIdx and different args do not mis-alias", async () => {
+    const store = createPendingToolStore();
+    const emitted: string[] = [];
+    store.onToolCall((c) => emitted.push(c.toolCallId));
+
+    // Waiter arrives first for a.ts, then before() arrives for b.ts (different args) -> must NOT alias.
+    const waitA = store.waitForResult({
+      conversationId: "conv-conc",
+      toolName: "read",
+      args: { path: "a.ts" },
+    });
+    expect(emitted).toHaveLength(1);
+    const idA = emitted[0]!;
+
+    const callB = store.before({
+      toolCallId: "tc-b",
+      conversationId: "conv-conc",
+      toolName: "read",
+      args: { path: "b.ts" },
+    });
+    expect(callB.toolCallId).toBe("tc-b");
+    expect(emitted).toHaveLength(2);
+
+    // Waiter for c.ts (different args from b.ts) must NOT claim unclaimed tc-b.
+    const waitC = store.waitForResult({
+      conversationId: "conv-conc",
+      toolName: "read",
+      args: { path: "c.ts" },
+    });
+    expect(emitted).toHaveLength(3);
+    const idC = emitted[2]!;
+
+    const waitB = store.waitForResult({
+      conversationId: "conv-conc",
+      toolName: "read",
+      args: { path: "b.ts" },
+    });
+    expect(emitted).toHaveLength(3);
+
+    expect(store.resolve({ toolCallId: idA, output: "out-a" })).toBe(true);
+    expect(store.resolve({ toolCallId: "tc-b", output: "out-b" })).toBe(true);
+    expect(store.resolve({ toolCallId: idC, output: "out-c" })).toBe(true);
+    expect((await waitA).output).toBe("out-a");
+    expect((await waitB).output).toBe("out-b");
+    expect((await waitC).output).toBe("out-c");
+    expect(store.size()).toBe(0);
+  });
+
+  test("duplicate before() on same (conversationId, stepIdx) aliases without double-emitting", async () => {
+    const store = createPendingToolStore();
+    const emitted: string[] = [];
+    store.onToolCall((c) => emitted.push(c.toolCallId));
+
+    const first = store.before({
+      toolCallId: "tc-first",
+      conversationId: "conv-dup",
+      stepIdx: 5,
+      toolName: "shell",
+      args: { command: "ls" },
+    });
+    const second = store.before({
+      toolCallId: "tc-second",
+      conversationId: "conv-dup",
+      stepIdx: 5,
+      toolName: "shell",
+      args: { command: "ls" },
+    });
+
+    expect(first.toolCallId).toBe("tc-first");
+    expect(second.toolCallId).toBe("tc-first");
+    expect(emitted).toEqual(["tc-first"]);
+
+    const wait = store.waitForResult({ conversationId: "conv-dup", stepIdx: 5 });
+    expect(store.resolve({ toolCallId: "tc-second", output: "ok" })).toBe(true);
+    expect((await wait).output).toBe("ok");
+    expect(store.size()).toBe(0);
+  });
 });
 
 describe("McpToolServer", () => {
@@ -480,6 +578,7 @@ describe("McpToolServer", () => {
       );
       await new Promise((r) => setTimeout(r, 40));
       expect(responses.has(4)).toBe(false);
+      expect(pendingA.size()).toBe(0);
 
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping", params: {} })}\n`);
       const pingRes = await waitId(5);
@@ -490,6 +589,36 @@ describe("McpToolServer", () => {
     } finally {
       await serverA.stop();
       await serverB.stop();
+    }
+  });
+
+  test("returns 400 Invalid Request on JSON null body without crashing or hanging", async () => {
+    const pending = createPendingToolStore();
+    const server = new McpToolServer({ pending });
+    await server.start();
+    try {
+      const cfg = server.getMcpServerConfig();
+      const authHeader = cfg.headers?.[0]?.value ?? "";
+
+      const nullRes = await fetch(cfg.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: "null",
+      });
+      expect(nullRes.status).toBe(400);
+      const nullBody = (await nullRes.json()) as { error?: { code?: number } };
+      expect(nullBody.error?.code).toBe(-32600);
+
+      // Server remains healthy for subsequent requests.
+      const pingRes = await fetch(cfg.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      expect(pingRes.status).toBe(200);
+      expect(((await pingRes.json()) as { result?: unknown }).result).toEqual({});
+    } finally {
+      await server.stop();
     }
   });
 });
@@ -589,14 +718,107 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     }
   });
 
-  test("client.mjs fails safe when socket is unreachable", async () => {
+  test("client.mjs fails open only when OPENCODE_AGY_HOOK_SOCK is unset, and fails closed when configured bridge fails or times out", async () => {
+    // Standalone agy (OPENCODE_AGY_HOOK_SOCK unset) -> fail open
+    const unsetEnv = { OPENCODE_AGY_HOOK_SOCK: "" };
+    expect(await runHookClient({ hookEventName: "PreToolUse" }, unsetEnv)).toEqual({ decision: "allow" });
+    expect(await runHookClient({ hookEventName: "PostToolUse" }, unsetEnv)).toEqual({});
+
+    // Configured bridge unreachable -> PreToolUse fails closed (deny), PostToolUse returns {}
     const missingEnv = { OPENCODE_AGY_HOOK_SOCK: join(makeTempDir(), "missing.sock") };
+    const preUnreachable = await runHookClient({ hookEventName: "PreToolUse" }, missingEnv);
+    expect(preUnreachable.decision).toBe("deny");
+    expect(await runHookClient({ hookEventName: "PostToolUse" }, missingEnv)).toEqual({});
 
-    const pre = await runHookClient({ hookEventName: "PreToolUse" }, missingEnv);
-    expect(pre).toEqual({ decision: "allow" });
+    // Configured bridge times out -> PreToolUse fails closed (deny)
+    const dir = makeTempDir();
+    const socketPath = join(dir, "slow-hooks.sock");
+    const slowServer = new HookServer({
+      socketPath,
+      token: "tok",
+      timeoutMs: 80,
+      handlers: {
+        async onPreToolUse() {
+          await new Promise((r) => setTimeout(r, 400));
+          return { decision: "allow" };
+        },
+      },
+    });
+    await slowServer.start();
+    try {
+      const preTimeout = await runHookClient(
+        { hookEventName: "PreToolUse", toolCall: { id: "t1", name: "read_file" } },
+        slowServer.getEnv(),
+      );
+      expect(preTimeout.decision).toBe("deny");
+    } finally {
+      await slowServer.stop();
+    }
+  });
 
-    const post = await runHookClient({ hookEventName: "PostToolUse" }, missingEnv);
-    expect(post).toEqual({});
+  test("HookServer rejects invalid/missing tokens and denies PreToolUse when handler throws", async () => {
+    const dir = makeTempDir();
+    const socketPath = join(dir, "auth-hooks.sock");
+    const server = new HookServer({
+      socketPath,
+      token: "expected-secret",
+      handlers: {
+        onPreToolUse() {
+          throw new Error("boom");
+        },
+      },
+    });
+    await server.start();
+    try {
+      // Missing token
+      const noToken = await runHookClient(
+        { hookEventName: "PreToolUse", toolCall: { id: "t1", name: "run_command" } },
+        { OPENCODE_AGY_HOOK_SOCK: socketPath, OPENCODE_AGY_HOOK_TOKEN: "" },
+      );
+      expect(noToken).toEqual({ decision: "deny", reason: "Missing hook token" });
+
+      // Wrong token
+      const badToken = await runHookClient(
+        { hookEventName: "PreToolUse", toolCall: { id: "t2", name: "run_command" } },
+        { OPENCODE_AGY_HOOK_SOCK: socketPath, OPENCODE_AGY_HOOK_TOKEN: "wrong-secret" },
+      );
+      expect(badToken).toEqual({ decision: "deny", reason: "Invalid hook token" });
+
+      // Valid token but handler throws -> fail closed (deny)
+      const threw = await runHookClient(
+        { hookEventName: "PreToolUse", toolCall: { id: "t3", name: "run_command" } },
+        server.getEnv(),
+      );
+      expect(threw.decision).toBe("deny");
+      expect(String(threw.reason)).toContain("boom");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("client.mjs flushes >64 KB PostToolUse overwriteResult without truncation", async () => {
+    const dir = makeTempDir();
+    const socketPath = join(dir, "large-hooks.sock");
+    const largeText = "x".repeat(128 * 1024);
+    const server = new HookServer({
+      socketPath,
+      token: "large-tok",
+      handlers: {
+        onPostToolUse() {
+          return { overwriteResult: largeText };
+        },
+      },
+    });
+    await server.start();
+    try {
+      const res = await runHookClient(
+        { hookEventName: "PostToolUse", toolCall: { id: "t-lg", name: "read_file" } },
+        server.getEnv(),
+      );
+      expect(res.overwriteResult).toBe(largeText);
+    } finally {
+      await server.stop();
+    }
   });
 
   test("installHooksPlugin writes plugin.json and hooks.json in plugin root", async () => {
@@ -633,6 +855,21 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
       read: { eager: true },
       shell: { eager: true },
     });
+  });
+
+  test("installHooksPlugin POSIX single-quotes paths with spaces and $VAR", async () => {
+    const geminiHome = join(makeTempDir(), "gemini-home");
+    const installed = await installHooksPlugin(geminiHome, {
+      nodeBinary: "/opt/my node/bin/node",
+      clientPath: "/tmp/$HOME/it's/client.mjs",
+    });
+    const hooksJson = JSON.parse(readFileSync(installed.hooksJsonPath, "utf8")) as Record<
+      string,
+      { PostInvocation: Array<{ command: string }> }
+    >;
+    expect(hooksJson[HOOK_PLUGIN_NAME]?.PostInvocation[0]?.command).toBe(
+      "'/opt/my node/bin/node' '/tmp/$HOME/it'\\''s/client.mjs'",
+    );
   });
 
   test("media-only native read_file policy allows media + internal MCP schemas and denies code/text", () => {

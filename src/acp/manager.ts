@@ -46,7 +46,10 @@ export class AcpProcessManager {
   private readonly opts: AcpProcessManagerOptions;
   private readonly pool = new Map<string, PoolEntry>();
   private readonly retired = new Set<PoolEntry>();
-  private readonly inflight = new Map<string, Promise<AcpConnection>>();
+  private readonly inflight = new Map<
+    string,
+    { promise: Promise<AcpConnection>; conn: AcpConnection; launchKey?: string }
+  >();
   private reapTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
@@ -84,7 +87,7 @@ export class AcpProcessManager {
       // System prompt / launch config changed: retire old process so fresh sessions reload agent.md.
       this.pool.delete(key);
       if (existing.inUse === 0) {
-        await existing.connection.close().catch(() => {});
+        void existing.connection.close().catch(() => {});
       } else {
         this.retired.add(existing);
       }
@@ -93,27 +96,45 @@ export class AcpProcessManager {
     }
 
     const pending = this.inflight.get(key);
-    if (pending) return pending;
+    if (pending) {
+      if (req.launchKey === undefined || pending.launchKey === req.launchKey) {
+        return pending.promise;
+      }
+      void pending.conn.close().catch(() => {});
+    }
+
+    const conn = new AcpConnection({
+      cwd: req.cwd,
+      agent: req.agent,
+      geminiHome: this.opts.config.geminiHome,
+      agyBinary: this.opts.config.agyBinary,
+      autoCompactOverride: this.opts.config.autoCompactOverride,
+      includeDefaultCustomizations: this.opts.config.includeDefaultCustomizations,
+      debug: this.opts.config.debug,
+      extraEnv: { ...this.opts.extraEnv, ...req.extraEnv },
+      onLog: this.opts.onLog,
+      onPermissionRequest: this.opts.onPermissionRequest,
+      spawnProcess: this.opts.spawnProcess,
+    });
 
     const creating = (async () => {
-      const conn = new AcpConnection({
-        cwd: req.cwd,
-        agent: req.agent,
-        geminiHome: this.opts.config.geminiHome,
-        agyBinary: this.opts.config.agyBinary,
-        autoCompactOverride: this.opts.config.autoCompactOverride,
-        includeDefaultCustomizations: this.opts.config.includeDefaultCustomizations,
-        debug: this.opts.config.debug,
-        extraEnv: { ...this.opts.extraEnv, ...req.extraEnv },
-        onLog: this.opts.onLog,
-        onPermissionRequest: this.opts.onPermissionRequest,
-        spawnProcess: this.opts.spawnProcess,
-      });
-
-      await conn.initialize();
+      try {
+        await conn.initialize();
+      } catch (err) {
+        await conn.close().catch(() => {});
+        throw err;
+      }
       if (this.disposed) {
-        await conn.close();
+        await conn.close().catch(() => {});
         throw new Error("AcpProcessManager was disposed during initialization");
+      }
+      if (this.inflight.get(key)?.conn !== conn) {
+        await conn.close().catch(() => {});
+        const newer = this.inflight.get(key);
+        if (newer) return newer.promise;
+        const pooled = this.pool.get(key);
+        if (pooled && pooled.connection.isAlive()) return pooled.connection;
+        throw new Error("AcpProcessManager connection superseded during initialization");
       }
       this.pool.set(key, {
         key,
@@ -125,18 +146,27 @@ export class AcpProcessManager {
       return conn;
     })();
 
-    this.inflight.set(key, creating);
+    this.inflight.set(key, { promise: creating, conn, launchKey: req.launchKey });
     try {
       return await creating;
     } finally {
-      this.inflight.delete(key);
+      if (this.inflight.get(key)?.conn === conn) {
+        this.inflight.delete(key);
+      }
     }
   }
 
   touch(cwd: string, agent?: string): void {
-    const entry = this.pool.get(this.makeKey(cwd, agent));
+    const key = this.makeKey(cwd, agent);
+    const now = Date.now();
+    const entry = this.pool.get(key);
     if (entry) {
-      entry.lastUsedAt = Date.now();
+      entry.lastUsedAt = now;
+    }
+    for (const retired of this.retired) {
+      if (retired.key === key) {
+        retired.lastUsedAt = now;
+      }
     }
   }
 
@@ -154,17 +184,9 @@ export class AcpProcessManager {
       }
     }
     const entry = this.pool.get(this.makeKey(cwd, agent));
-    if (!entry) return;
+    if (!entry || (connection && entry.connection !== connection)) return;
     entry.inUse = Math.max(0, entry.inUse + (active ? 1 : -1));
     entry.lastUsedAt = Date.now();
-  }
-
-  async release(cwd: string, agent?: string): Promise<void> {
-    const key = this.makeKey(cwd, agent);
-    const entry = this.pool.get(key);
-    if (!entry) return;
-    this.pool.delete(key);
-    await entry.connection.close();
   }
 
   async reapIdle(now = Date.now()): Promise<number> {
@@ -187,7 +209,7 @@ export class AcpProcessManager {
         this.retired.delete(entry);
         continue;
       }
-      if (entry.inUse === 0 || now - entry.lastUsedAt >= idleMs) {
+      if (entry.inUse === 0) {
         this.retired.delete(entry);
         toClose.push(entry);
       }
@@ -204,8 +226,13 @@ export class AcpProcessManager {
       this.reapTimer = null;
     }
     const entries = [...this.pool.values(), ...this.retired];
+    const inflightConns = [...this.inflight.values()].map((i) => i.conn);
     this.pool.clear();
     this.retired.clear();
-    await Promise.allSettled(entries.map((entry) => entry.connection.close()));
+    this.inflight.clear();
+    await Promise.allSettled([
+      ...entries.map((entry) => entry.connection.close()),
+      ...inflightConns.map((conn) => conn.close()),
+    ]);
   }
 }

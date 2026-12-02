@@ -10,7 +10,7 @@ export interface InstallHooksOptions {
   clientPath?: string;
   /** Node binary used to invoke client.mjs (defaults to "node"). */
   nodeBinary?: string;
-  /** Per-hook command timeout in seconds (defaults to 10). */
+  /** Per-hook command timeout in seconds (defaults to 30; PreToolUse defaults to 300). */
   timeoutSeconds?: number;
 }
 
@@ -23,6 +23,10 @@ export interface InstalledHookPlugin {
 
 export function resolveHookClientPath(): string {
   return fileURLToPath(new URL("./client.mjs", import.meta.url));
+}
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 /**
@@ -48,7 +52,7 @@ export async function installHooksPlugin(
 
   await mkdir(pluginDir, { recursive: true });
 
-  const command = `${nodeBinary} ${JSON.stringify(clientPath)}`;
+  const command = `${shellQuote(nodeBinary)} ${shellQuote(clientPath)}`;
   const handler = {
     type: "command",
     command,

@@ -29,22 +29,6 @@ export interface AcpMcpServerConfig {
   headers?: AcpMcpServerHeader[];
 }
 
-export interface AcpSessionInfo {
-  sessionId: string;
-  cwd: string;
-  agent?: string;
-  model?: string;
-  createdAt: number;
-  lastUsedAt: number;
-  capabilities?: {
-    loadSession?: boolean;
-    resume?: boolean;
-    close?: boolean;
-    list?: boolean;
-    fork?: boolean;
-  };
-}
-
 export interface AcpToolCallEvent {
   toolCallId: string;
   toolName: string;
@@ -205,14 +189,6 @@ export interface SyncState {
 export interface InstructionEntry {
   key: string;
   text: string;
-}
-
-export interface InstructionState {
-  agent?: string;
-  /** Normalized instruction map (key -> text) last sent to the session. */
-  entries: Record<string, string>;
-  /** Pending mid-turn reminders queued for PreInvocation/PostInvocation injection. */
-  pendingReminders: string[];
 }
 
 export interface AgentPromptSpec {
