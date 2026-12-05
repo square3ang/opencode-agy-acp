@@ -16,6 +16,7 @@ import {
 import {
   HOOK_PLUGIN_NAME,
   HookServer,
+  NATIVE_PRE_TOOL_USE_MATCHER,
   installHooksPlugin,
   resolveHookClientPath,
 } from "../src/hooks/index.js";
@@ -837,7 +838,9 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
       Record<string, unknown>
     >;
     const pluginHooks = hooksJson[HOOK_PLUGIN_NAME];
-    expect(pluginHooks?.PreToolUse).toBeDefined();
+    expect(pluginHooks?.PreToolUse).toEqual([
+      expect.objectContaining({ matcher: NATIVE_PRE_TOOL_USE_MATCHER }),
+    ]);
     expect(pluginHooks?.PostToolUse).toBeUndefined();
     expect(pluginHooks?.PostInvocation).toBeDefined();
     expect(pluginHooks?.PreInvocation).toBeUndefined();

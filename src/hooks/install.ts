@@ -1,9 +1,18 @@
 import { randomBytes } from "node:crypto";
+import { accessSync, constants } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const HOOK_PLUGIN_NAME = "opencode-agy-hooks";
+
+/**
+ * Match only native agy tools and lazy `call_mcp_tool` in `PreToolUse`.
+ * Eager `mcp_opencode-tools_*` calls bind directly via ACP `tool_call` + HTTP MCP `tools/call`
+ * with zero per-call hook process spawn overhead.
+ */
+export const NATIVE_PRE_TOOL_USE_MATCHER =
+  "read_file|view_file|run_command|write_file|edit_file|search_web|generate_image|schedule|manage_task|invoke_subagent|define_subagent|send_message|manage_subagents|ask_question|list_resources|read_resource|call_mcp_tool";
 
 export interface InstallHooksOptions {
   /** Override path to client.mjs (defaults to sibling client.mjs). */
@@ -25,6 +34,21 @@ export function resolveHookClientPath(): string {
   return fileURLToPath(new URL("./client.mjs", import.meta.url));
 }
 
+export function resolveHookRuntimeBinary(): string {
+  const pathEnv = process.env.PATH ?? "";
+  const binName = process.platform === "win32" ? "bun.exe" : "bun";
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    try {
+      accessSync(join(dir, binName), constants.X_OK);
+      return "bun";
+    } catch {
+      // keep searching PATH
+    }
+  }
+  return "node";
+}
+
 function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
@@ -41,7 +65,7 @@ export async function installHooksPlugin(
   options: InstallHooksOptions = {},
 ): Promise<InstalledHookPlugin> {
   const clientPath = options.clientPath ?? resolveHookClientPath();
-  const nodeBinary = options.nodeBinary ?? "node";
+  const nodeBinary = options.nodeBinary ?? resolveHookRuntimeBinary();
   const timeout = options.timeoutSeconds ?? 30;
   // PreToolUse can wait for interactive OpenCode permission prompts on bridged read_file calls.
   const preToolTimeout = options.timeoutSeconds ?? 300;
@@ -69,13 +93,13 @@ export async function installHooksPlugin(
   };
 
   // Register only the hooks the provider actually uses:
-  // - PreToolUse (*): PendingToolStore registration + media-only read_file permission gating
+  // - PreToolUse (native tools + call_mcp_tool): media-only read_file gating (0 spawns on eager MCP tools)
   // - PostInvocation: mid-turn reminder and steering injection
   const hooksConfig = {
     [HOOK_PLUGIN_NAME]: {
       PreToolUse: [
         {
-          matcher: "*",
+          matcher: NATIVE_PRE_TOOL_USE_MATCHER,
           hooks: [preToolHandler],
         },
       ],
