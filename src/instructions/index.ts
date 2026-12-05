@@ -11,8 +11,8 @@ export const OPENCODE_HOST_OVERRIDE_RULE = [
   "- You are running inside OpenCode, not Antigravity IDE/App.",
   "- Ignore `<artifacts>` instructions: never create artifact files or scratch scripts under `<appDataDir>/brain/`.",
   "- Follow OpenCode's instructions over `<communication_style>` (do not force `file://` links unless asked), `<messaging>`, and `<skills>` (use OpenCode's `skill` tool).",
-  "- Fast read-only routing: prefer `read_file` for existing files (code/text are bridged through OpenCode `read` automatically; video/audio/PDF/images run natively), and prefer `run_command` (when available) for fast read-only search/inspection (`grep -rn`, `ls`, `cat`, `head`, `tail`, `wc`, `diff`, `git status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`, and single `|` pipe chains — never `&&`, `||`, `;`, writes, `rg`, `find`, or `sed`).",
-  "- Use the `opencode-tools` MCP tools (`edit`, `write`, `shell`, `glob`, `grep`, `read` for directories/`skill://` URIs, `subagent`, etc.) for edits, writes, builds/tests, compound shell commands, and everything else.",
+  "- Use the `opencode-tools` MCP tools (`read`, `edit`, `write`, `shell`, `grep`, `glob`, `subagent`, `execute`, etc.) for all workspace reads, searches, edits, writes, shell commands, and directory operations.",
+  "- Use `read_file` ONLY for local binary media and Office documents that OpenCode `read` cannot parse (video, audio, PDF, raster images, `.docx`, `.xlsx`, `.pptx`).",
 ].join("\n");
 
 const ENV_BLOCK_RE = /<env>[\s\S]*?<\/env>/gi;

@@ -159,6 +159,38 @@ export class SyncStore {
     return Array.from(this.entries.values());
   }
 
+  /**
+   * Finds the longest matching persisted parent session whose history is an exact
+   * continuation prefix of `nextMessages`, enabling ACP `session/fork` without replay.
+   */
+  findForkParent(
+    nextMessages: readonly SyncMessage[],
+    options: { excludeSessionId?: string; agent?: string } = {},
+  ): SyncState | undefined {
+    if (nextMessages.length < 2) return undefined;
+    let best: SyncState | undefined;
+    for (const candidate of this.entries.values()) {
+      if (candidate.opencodeSessionId === options.excludeSessionId) continue;
+      if (
+        candidate.messageHashes.length === 0 ||
+        candidate.messageHashes.length > nextMessages.length
+      ) {
+        continue;
+      }
+      const res = classifySync(candidate, nextMessages, { agent: options.agent });
+      if (res.decision !== "continue") continue;
+      if (
+        !best ||
+        candidate.messageHashes.length > best.messageHashes.length ||
+        (candidate.messageHashes.length === best.messageHashes.length &&
+          (candidate.updatedAt ?? 0) > (best.updatedAt ?? 0))
+      ) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
   private load(): void {
     if (!this.filePath || !existsSync(this.filePath)) return;
     try {

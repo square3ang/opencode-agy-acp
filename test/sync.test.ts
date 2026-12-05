@@ -321,4 +321,45 @@ describe("SyncStore persistence & subagent cleanup", () => {
     expect(reloaded.get("oc-del")).toBeUndefined();
     expect(reloaded.get("oc-ws2")?.agySessionId).toBe("agy-ws2");
   });
+
+  test("findForkParent selects longest matching continuation prefix for session/fork", () => {
+    const store = createSyncStore();
+    const sharedPrefix: SyncMessage[] = [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+    ];
+    const deeperPrefix: SyncMessage[] = [
+      ...sharedPrefix,
+      { role: "user", content: "q2" },
+      { role: "assistant", content: "a2" },
+    ];
+    store.set(
+      makePrevState(sharedPrefix, {
+        opencodeSessionId: "oc-parent-short",
+        agySessionId: "agy-short",
+        agent: "build",
+      }),
+    );
+    store.set(
+      makePrevState(deeperPrefix, {
+        opencodeSessionId: "oc-parent-deep",
+        agySessionId: "agy-deep",
+        agent: "build",
+      }),
+    );
+
+    const forkedMessages: SyncMessage[] = [...deeperPrefix, { role: "user", content: "q3-fork" }];
+    expect(
+      store.findForkParent(forkedMessages, { excludeSessionId: "oc-fork-1", agent: "build" })
+        ?.agySessionId,
+    ).toBe("agy-deep");
+    // Agent mismatch does not fork across incompatible agent prompts.
+    expect(
+      store.findForkParent(forkedMessages, { excludeSessionId: "oc-fork-1", agent: "plan" }),
+    ).toBeUndefined();
+    // Single-message new session never matches a fork parent.
+    expect(
+      store.findForkParent([{ role: "user", content: "q1" }], { excludeSessionId: "oc-new" }),
+    ).toBeUndefined();
+  });
 });

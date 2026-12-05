@@ -69,8 +69,7 @@ export async function installHooksPlugin(
   };
 
   // Register only the hooks the provider actually uses:
-  // - PreToolUse (*): PendingToolStore registration + read_file/run_command bridge & gating
-  // - PostToolUse (read_file, run_command): overwriteResult with OpenCode tool output (0 overhead on other tools)
+  // - PreToolUse (*): PendingToolStore registration + media-only read_file permission gating
   // - PostInvocation: mid-turn reminder and steering injection
   const hooksConfig = {
     [HOOK_PLUGIN_NAME]: {
@@ -78,16 +77,6 @@ export async function installHooksPlugin(
         {
           matcher: "*",
           hooks: [preToolHandler],
-        },
-      ],
-      PostToolUse: [
-        {
-          matcher: "read_file",
-          hooks: [handler],
-        },
-        {
-          matcher: "run_command",
-          hooks: [handler],
         },
       ],
       PostInvocation: [handler],

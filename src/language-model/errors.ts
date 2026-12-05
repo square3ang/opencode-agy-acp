@@ -20,6 +20,8 @@ export interface MapAcpErrorContext {
   geminiHome?: string;
 }
 
+const NON_RETRYABLE_USAGE_LIMIT_RE =
+  /5-hour usage limit|usage limit reached|rolling.*limit/i;
 const QUOTA_OR_RATE_LIMIT_RE =
   /quota|rate[\s_-]?limit|resource[_\s-]?exhausted|too many requests|\b429\b/i;
 const AUTH_REQUIRED_RE =
@@ -95,6 +97,18 @@ export function mapAcpError(error: unknown, context: MapAcpErrorContext = {}): E
     const abortErr = new Error(meta.message || "ACP request cancelled");
     abortErr.name = "AbortError";
     return abortErr;
+  }
+
+  if (NON_RETRYABLE_USAGE_LIMIT_RE.test(meta.message)) {
+    return new APICallError({
+      message: meta.message,
+      url,
+      requestBodyValues,
+      statusCode: 429,
+      isRetryable: false,
+      cause: error,
+      data: meta.data ?? { code: meta.code },
+    });
   }
 
   if (

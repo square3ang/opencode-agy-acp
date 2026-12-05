@@ -688,6 +688,14 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       expect(isRetryableAcpError(errPart.error)).toBe(true);
     }
 
+    // Rolling 5-hour usage limit (agy 1.5.25+) maps to 429 non-retryable.
+    const limitErr = mapAcpError(new AcpRpcError("5-hour usage limit reached", 429));
+    expect(APICallError.isInstance(limitErr)).toBe(true);
+    if (APICallError.isInstance(limitErr)) {
+      expect(limitErr.statusCode).toBe(429);
+      expect(limitErr.isRetryable).toBe(false);
+    }
+
     // Auth required (-32000) maps to 401 non-retryable with GEMINI_HOME login hint.
     const authErr = mapAcpError(new AcpRpcError("Authentication required", -32000), {
       geminiHome: "/tmp/isolated-agy",
@@ -699,6 +707,43 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       expect(authErr.message).toContain("GEMINI_HOME=/tmp/isolated-agy agy acp --login");
     }
 
+    await conn.close();
+  });
+
+  test("AcpConnection advertises supportsSessionFork and invokes session/fork", async () => {
+    const methods: string[] = [];
+    const spawnProcess: AcpSpawnFn = () =>
+      new FakeAcpChild((req, send) => {
+        methods.push(req.method);
+        if (req.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            },
+          });
+        } else if (req.method === "session/fork") {
+          send({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { sessionId: `forked-from-${String(req.params?.sessionId)}` },
+          });
+        }
+      });
+
+    const conn = new AcpConnection({
+      cwd: "/tmp/project",
+      geminiHome: "/tmp/gemini-home",
+      spawnProcess,
+    });
+    expect(conn.supportsSessionFork()).toBe(false);
+    await conn.initialize();
+    expect(conn.supportsSessionFork()).toBe(true);
+    const forked = await conn.sessionFork({ sessionId: "agy-parent-1", cwd: "/tmp/project" });
+    expect(forked.sessionId).toBe("forked-from-agy-parent-1");
+    expect(methods).toEqual(["initialize", "session/fork"]);
     await conn.close();
   });
 

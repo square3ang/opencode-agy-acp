@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { extname, isAbsolute, join, resolve, sep } from "node:path";
 import { Model, Plugin, Provider } from "@opencode/plugin";
@@ -67,271 +67,10 @@ const NATIVE_READ_FILE_MEDIA_EXTS = new Set([
   ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".3gp", ".flv", ".wmv",
   // Audio
   ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus", ".aiff",
-  // Document & raster images (SVG stays on OpenCode `read` as text)
-  ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif",
+  // Document, spreadsheet, presentation & raster images (SVG stays on OpenCode `read` as text)
+  ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif",
 ]);
-
-const ALLOWED_READ_ONLY_RUN_COMMANDS = new Set([
-  "grep",
-  "egrep",
-  "fgrep",
-  "ls",
-  "cat",
-  "head",
-  "tail",
-  "wc",
-  "diff",
-  "comm",
-  "stat",
-  "readlink",
-  "realpath",
-  "basename",
-  "dirname",
-  "pwd",
-  "echo",
-  "which",
-  "type",
-  "jq",
-  "column",
-  "strings",
-  "hexdump",
-  "od",
-  "md5sum",
-  "sha256sum",
-  "sha1sum",
-  "uname",
-  "ps",
-  "df",
-  "du",
-  "free",
-  "uptime",
-  "date",
-  "whoami",
-  "id",
-]);
-
-const ALLOWED_GIT_READ_ONLY_SUBCOMMANDS = new Set([
-  "status",
-  "diff",
-  "log",
-  "show",
-  "rev-parse",
-  "ls-files",
-  "rev-list",
-  "describe",
-]);
-
-const DISALLOWED_GIT_FLAGS = new Set([
-  "-c",
-  "--config-env",
-  "--exec-path",
-  "--git-dir",
-  "--work-tree",
-  "--ext-diff",
-  "--textconv",
-  "-o",
-  "--output",
-  "--exec",
-  "--batch-command",
-]);
-
-export function extractRunCommandLine(args?: Record<string, unknown>): string | undefined {
-  if (!args) return undefined;
-  for (const key of ["CommandLine", "command", "cmd"] as const) {
-    const val = args[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return undefined;
-}
-
-interface ShellToken {
-  value: string;
-  quoted: boolean;
-}
-
-/**
- * Splits a shell command line into pipeline segments separated by unquoted `|`.
- * Returns null if the command contains newlines, unbalanced quotes, compound
- * operators (`;`, `&&`, `||`, `&`), subshells, command/variable expansions,
- * or disallowed redirections (only exact unquoted `2>/dev/null` is permitted).
- */
-function parseReadOnlyPipeline(commandLine: string): ShellToken[][] | null {
-  const input = commandLine.trim();
-  if (!input || /[\r\n\0]/.test(input)) return null;
-
-  const segments: ShellToken[][] = [];
-  let currentSegment: ShellToken[] = [];
-  let currentToken = "";
-  let tokenHasChars = false;
-  let tokenQuoted = false;
-  let tokenHasUnquotedRedirect = false;
-  let quote: "'" | '"' | null = null;
-
-  const flushToken = (): boolean => {
-    if (!tokenHasChars) return true;
-    const tok: ShellToken = { value: currentToken, quoted: tokenQuoted };
-    const hadRedirect = tokenHasUnquotedRedirect;
-    currentToken = "";
-    tokenHasChars = false;
-    tokenQuoted = false;
-    tokenHasUnquotedRedirect = false;
-    if (hadRedirect) {
-      if (!tok.quoted && tok.value === "2>/dev/null") {
-        return true;
-      }
-      return false;
-    }
-    currentSegment.push(tok);
-    return true;
-  };
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!;
-    const next = input[i + 1];
-
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      } else {
-        currentToken += ch;
-        tokenHasChars = true;
-      }
-      continue;
-    }
-
-    if (quote === '"') {
-      if (ch === "\\") {
-        if (next === undefined) return null;
-        currentToken += next;
-        tokenHasChars = true;
-        i++;
-        continue;
-      }
-      if (ch === '"') {
-        quote = null;
-        continue;
-      }
-      if (ch === "`") return null;
-      if (ch === "$" && next !== undefined && (next === "(" || /[A-Za-z_{?*@#!\-0-9]/.test(next))) {
-        return null;
-      }
-      currentToken += ch;
-      tokenHasChars = true;
-      continue;
-    }
-
-    // Unquoted context
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      tokenQuoted = true;
-      tokenHasChars = true;
-      continue;
-    }
-    if (ch === "\\") {
-      if (next === undefined) return null;
-      currentToken += next;
-      tokenHasChars = true;
-      i++;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (!flushToken()) return null;
-      continue;
-    }
-    if (ch === "|") {
-      if (next === "|" || next === "&") return null;
-      if (!flushToken()) return null;
-      if (currentSegment.length === 0) return null;
-      segments.push(currentSegment);
-      currentSegment = [];
-      continue;
-    }
-    if (ch === ";" || ch === "&" || ch === "`" || ch === "(" || ch === ")") {
-      return null;
-    }
-    if (ch === "$" && next !== undefined && (next === "(" || /[A-Za-z_{?*@#!\-0-9]/.test(next))) {
-      return null;
-    }
-    if (ch === "<" || ch === ">") {
-      tokenHasUnquotedRedirect = true;
-    }
-    currentToken += ch;
-    tokenHasChars = true;
-  }
-
-  if (quote !== null) return null;
-  if (!flushToken()) return null;
-  if (currentSegment.length === 0) return null;
-  segments.push(currentSegment);
-  return segments;
-}
-
-export function isAllowedReadOnlyRunCommand(commandLine: string): boolean {
-  const segments = parseReadOnlyPipeline(commandLine);
-  if (!segments || segments.length === 0) return false;
-
-  for (const segment of segments) {
-    const head = segment[0];
-    if (!head || !head.value) return false;
-    const cmd = head.value;
-    // Reject env assignments (FOO=bar cmd) and path-qualified executables (/bin/sh, ./script).
-    if (cmd.includes("=") || cmd.includes("/")) return false;
-
-    if (cmd === "git") {
-      let idx = 1;
-      while (idx < segment.length) {
-        const arg = segment[idx]!.value;
-        if (arg === "--no-pager" || arg === "-P") {
-          idx++;
-          continue;
-        }
-        break;
-      }
-      const subcmd = segment[idx]?.value;
-      if (!subcmd || !ALLOWED_GIT_READ_ONLY_SUBCOMMANDS.has(subcmd)) {
-        return false;
-      }
-      for (let j = idx + 1; j < segment.length; j++) {
-        const arg = segment[j]!.value;
-        if (
-          DISALLOWED_GIT_FLAGS.has(arg) ||
-          arg.startsWith("--output=") ||
-          arg.startsWith("--exec=") ||
-          arg.startsWith("--exec-path=") ||
-          arg.startsWith("--git-dir=") ||
-          arg.startsWith("--work-tree=") ||
-          arg.startsWith("--config-env=")
-        ) {
-          return false;
-        }
-      }
-      continue;
-    }
-
-    if (!ALLOWED_READ_ONLY_RUN_COMMANDS.has(cmd)) {
-      return false;
-    }
-
-    if (cmd === "tail") {
-      for (let j = 1; j < segment.length; j++) {
-        const arg = segment[j]!.value;
-        if (
-          arg === "-f" ||
-          arg === "-F" ||
-          arg === "--follow" ||
-          arg.startsWith("--follow=") ||
-          /^-[^-]*[fF]/.test(arg)
-        ) {
-          return false;
-        }
-      }
-    }
-  }
-
-  return true;
-}
 
 export function extractReadFilePath(args?: Record<string, unknown>): string | undefined {
   if (!args) return undefined;
@@ -354,56 +93,6 @@ export function isNativeReadFileAllowed(filePath: string, geminiHome: string): b
   if (!filePath.trim()) return false;
   if (isInternalMcpSchemaPath(filePath, geminiHome)) return true;
   return NATIVE_READ_FILE_MEDIA_EXTS.has(extname(filePath).toLowerCase());
-}
-
-export function mapReadFileArgsToOpencodeRead(
-  filePath: string,
-  args?: Record<string, unknown>,
-): Record<string, unknown> {
-  const mapped: Record<string, unknown> = { path: filePath };
-  const startRaw = args?.StartLine ?? args?.startLine ?? args?.offset;
-  const endRaw = args?.EndLine ?? args?.endLine;
-  const start =
-    typeof startRaw === "number" && Number.isInteger(startRaw) && startRaw >= 1
-      ? startRaw
-      : undefined;
-  const end =
-    typeof endRaw === "number" && Number.isInteger(endRaw) && endRaw >= 1
-      ? endRaw
-      : undefined;
-  if (start !== undefined) {
-    mapped.offset = start;
-    if (end !== undefined && end >= start) {
-      mapped.limit = end - start + 1;
-    }
-  } else if (end !== undefined) {
-    mapped.limit = end;
-  }
-  return mapped;
-}
-
-export function formatBridgedToolOutput(output: unknown): string | undefined {
-  if (typeof output === "string") return output;
-  if (Array.isArray(output)) {
-    const texts: string[] = [];
-    for (const part of output) {
-      if (
-        part &&
-        typeof part === "object" &&
-        (part as { type?: unknown }).type === "text" &&
-        typeof (part as { text?: unknown }).text === "string"
-      ) {
-        texts.push((part as { text: string }).text);
-      }
-    }
-    return texts.length > 0 ? texts.join("\n") : undefined;
-  }
-  if (output === null || output === undefined) return "";
-  try {
-    return JSON.stringify(output);
-  } catch {
-    return String(output);
-  }
 }
 
 export function resolveConfig(options?: Record<string, unknown>): AgyProviderConfig {
@@ -562,11 +251,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     await mcpServer.start();
 
     const sessionStates = new Map<string, SessionRuntimeState>();
-    const sessionHasReadTool = new Map<string, boolean>();
-    const sessionHasShellTool = new Map<string, boolean>();
     const agyToOpencodeSession = new Map<string, string>();
-    const bridgedToolResults = new Map<string, string>();
-    const approvedNativeRunCommands = new Map<string, string>();
     let lastActiveAgent: string | undefined;
 
     const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void => {
@@ -577,9 +262,6 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         if (oldest !== undefined) map.delete(oldest);
       }
     };
-
-    const bridgedToolKey = (conversationId: string, toolCallId: string, stepIdx?: number): string =>
-      toolCallId ? `id:${toolCallId}` : `step:${conversationId}:${String(stepIdx ?? "")}`;
 
     const checkPermission = async (
       conversationId: string,
@@ -635,150 +317,11 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 ? { decision: "allow" }
                 : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
             }
-
-            // Native read_file ignores PostToolUse overwriteResult when it errors (e.g. directories
-            // or missing files), so redirect those cleanly to OpenCode's `read` tool.
-            const diskPath = isAbsolute(targetPath)
-              ? targetPath
-              : resolve(String(ctx.location.directory), targetPath);
-            let isRegularFile = false;
-            try {
-              isRegularFile = statSync(diskPath).isFile();
-            } catch {
-              isRegularFile = false;
-            }
-            if (!isRegularFile) {
-              return {
-                decision: "deny",
-                reason:
-                  "read_file only reads existing files. Use the OpenCode `read` tool for directories, virtual URIs, or missing files.",
-              };
-            }
-
-            const ocSessionId = agyToOpencodeSession.get(input.conversationId);
-            const canBridgeRead = ocSessionId
-              ? (sessionHasReadTool.get(ocSessionId) ?? knownEagerTools.has("read"))
-              : false;
-            if (!canBridgeRead) {
-              const perm = await checkPermission(input.conversationId, "read", { path: targetPath });
-              return perm.allowed
-                ? { decision: "allow" }
-                : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
-            }
-
-            const toolCallId =
-              input.toolCall.id ||
-              `read_file:${input.conversationId}:${String(input.stepIdx ?? Date.now())}`;
-            const mappedArgs = mapReadFileArgsToOpencodeRead(targetPath, input.toolCall.arguments);
-            pending.before({
-              toolCallId,
-              conversationId: input.conversationId || undefined,
-              stepIdx: input.stepIdx,
-              toolName: "read",
-              args: mappedArgs,
-            });
-            try {
-              const result = await pending.waitForResult({
-                toolCallId,
-                conversationId: input.conversationId || undefined,
-                stepIdx: input.stepIdx,
-              });
-              const formatted = formatBridgedToolOutput(result.output);
-              if (result.isError) {
-                return {
-                  decision: "deny",
-                  reason: formatted || "OpenCode read tool failed",
-                };
-              }
-              if (formatted !== undefined) {
-                setBounded(
-                  bridgedToolResults,
-                  bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx),
-                  formatted,
-                  100,
-                );
-              }
-              return { decision: "allow" };
-            } catch (err) {
-              return {
-                decision: "deny",
-                reason: err instanceof Error ? err.message : String(err),
-              };
-            }
-          }
-          if (toolName === "run_command") {
-            const args = input.toolCall.arguments;
-            if (args?.IsDaemon === true) {
-              return {
-                decision: "deny",
-                reason:
-                  "run_command cannot start background/daemon processes. Use the OpenCode `shell` tool instead.",
-              };
-            }
-            const cmd = extractRunCommandLine(args);
-            if (!cmd || !isAllowedReadOnlyRunCommand(cmd)) {
-              return {
-                decision: "deny",
-                reason:
-                  "run_command is restricted to fast read-only commands (grep, ls, cat, head, tail, wc, diff, git status/diff/log/show/rev-parse/ls-files, and | pipe chains without &&, ;, or redirects). Use the OpenCode `shell` tool for all other commands.",
-              };
-            }
-            const ocSessionId = agyToOpencodeSession.get(input.conversationId);
-            const canRunShell = ocSessionId
-              ? (sessionHasShellTool.get(ocSessionId) ?? knownEagerTools.has("shell"))
-              : false;
-            if (!canRunShell) {
-              return {
-                decision: "deny",
-                reason: "Shell execution is not enabled for this OpenCode session.",
-              };
-            }
-            const toolCallId =
-              input.toolCall.id ||
-              `run_command:${input.conversationId}:${String(input.stepIdx ?? Date.now())}`;
-            pending.before({
-              toolCallId,
-              conversationId: input.conversationId || undefined,
-              stepIdx: input.stepIdx,
-              toolName: "shell",
-              args: { command: cmd },
-            });
-            try {
-              const result = await pending.waitForResult({
-                toolCallId,
-                conversationId: input.conversationId || undefined,
-                stepIdx: input.stepIdx,
-              });
-              const formatted = formatBridgedToolOutput(result.output);
-              if (result.isError) {
-                return {
-                  decision: "deny",
-                  reason: formatted || "OpenCode shell tool failed",
-                };
-              }
-              if (formatted !== undefined) {
-                setBounded(
-                  bridgedToolResults,
-                  bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx),
-                  formatted,
-                  100,
-                );
-              }
-              if (input.conversationId && input.toolCall.id) {
-                setBounded(
-                  approvedNativeRunCommands,
-                  `${input.conversationId}:${input.toolCall.id}`,
-                  cmd,
-                  100,
-                );
-              }
-              return { decision: "allow" };
-            } catch (err) {
-              return {
-                decision: "deny",
-                reason: err instanceof Error ? err.message : String(err),
-              };
-            }
+            return {
+              decision: "deny",
+              reason:
+                "Use the OpenCode `read` tool for text files, code, directories, and skill:// URIs. `read_file` is only for binary media and Office documents (video, audio, PDF, images, docx/xlsx/pptx).",
+            };
           }
           const perm = await checkPermission(
             input.conversationId,
@@ -788,27 +331,6 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           return perm.allowed
             ? { decision: "allow" }
             : { decision: "deny", reason: perm.reason ?? "Permission denied by OpenCode" };
-        },
-        onPostToolUse: async (input) => {
-          if (
-            input.toolCall.name !== "read_file" &&
-            input.toolCall.name !== "view_file" &&
-            input.toolCall.name !== "run_command"
-          ) {
-            return;
-          }
-          const keyById = bridgedToolKey(input.conversationId, input.toolCall.id, input.stepIdx);
-          let cached = bridgedToolResults.get(keyById);
-          if (cached !== undefined) {
-            bridgedToolResults.delete(keyById);
-            return { overwriteResult: cached };
-          }
-          const keyByStep = bridgedToolKey(input.conversationId, "", input.stepIdx);
-          cached = bridgedToolResults.get(keyByStep);
-          if (cached !== undefined) {
-            bridgedToolResults.delete(keyByStep);
-            return { overwriteResult: cached };
-          }
         },
       },
     });
@@ -861,50 +383,6 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         );
         return allowOpt
           ? { outcome: { outcome: "selected", optionId: allowOpt.optionId } }
-          : { outcome: { outcome: "cancelled" } };
-      }
-
-      if (action === "run_command") {
-        const cmd = extractRunCommandLine(rawInput);
-        const callId = params.toolCall?.toolCallId;
-        const approvalKey = params.sessionId && callId ? `${params.sessionId}:${callId}` : "";
-        if (rawInput?.IsDaemon === true || !cmd || !isAllowedReadOnlyRunCommand(cmd)) {
-          const rejectOpt = options.find(
-            (o) => o.kind === "reject_once" || o.kind === "reject_always",
-          );
-          return rejectOpt
-            ? { outcome: { outcome: "selected", optionId: rejectOpt.optionId } }
-            : { outcome: { outcome: "cancelled" } };
-        }
-        if (approvalKey && approvedNativeRunCommands.get(approvalKey) === cmd) {
-          approvedNativeRunCommands.delete(approvalKey);
-          const allowOpt = options.find(
-            (o) => o.kind === "allow_once" || o.kind === "allow_always",
-          );
-          return allowOpt
-            ? { outcome: { outcome: "selected", optionId: allowOpt.optionId } }
-            : { outcome: { outcome: "cancelled" } };
-        }
-        const ocSessionId = agyToOpencodeSession.get(params.sessionId);
-        const canRunShell = ocSessionId
-          ? (sessionHasShellTool.get(ocSessionId) ?? knownEagerTools.has("shell"))
-          : false;
-        const check = canRunShell
-          ? await checkPermission(params.sessionId, "shell", { command: cmd })
-          : { allowed: false };
-        if (check.allowed) {
-          const allowOpt = options.find(
-            (o) => o.kind === "allow_once" || o.kind === "allow_always",
-          );
-          return allowOpt
-            ? { outcome: { outcome: "selected", optionId: allowOpt.optionId } }
-            : { outcome: { outcome: "cancelled" } };
-        }
-        const rejectOpt = options.find(
-          (o) => o.kind === "reject_once" || o.kind === "reject_always",
-        );
-        return rejectOpt
-          ? { outcome: { outcome: "selected", optionId: rejectOpt.optionId } }
           : { outcome: { outcome: "cancelled" } };
       }
 
@@ -1105,9 +583,6 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const sessionId = String(input.sessionID);
           const agent = input.agent ? String(input.agent) : undefined;
           if (agent) lastActiveAgent = agent;
-          const hasShellTool = "shell" in input.tools;
-          setBounded(sessionHasReadTool, sessionId, "read" in input.tools, 200);
-          setBounded(sessionHasShellTool, sessionId, hasShellTool, 200);
 
           const toolDefs: McpToolDefinition[] = Object.entries(input.tools).map(([name, def]) => ({
             name,
@@ -1147,18 +622,16 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           let launchKey: string | undefined;
           if (agent) {
             const promptBody = agentPrompt || `You are acting as the OpenCode "${agent}" agent.`;
-            const agentTools = hasShellTool ? ["read_file", "run_command"] : ["read_file"];
-            const agentCacheKey = `${agentTools.join(",")}\n${promptBody}`;
-            launchKey = hashInstructionText(agentCacheKey);
-            if (writtenAgentPrompts.get(agent) !== agentCacheKey) {
+            launchKey = hashInstructionText(promptBody);
+            if (writtenAgentPrompts.get(agent) !== promptBody) {
               const agentSpec: AgentPromptSpec = {
                 name: agent,
                 description: `OpenCode agent ${agent}`,
                 prompt: promptBody,
-                tools: agentTools,
+                tools: ["read_file"],
               };
               writeAgentFile(config.geminiHome, agentSpec);
-              writtenAgentPrompts.set(agent, agentCacheKey);
+              writtenAgentPrompts.set(agent, promptBody);
             }
           } else if (agentPrompt) {
             nextInstructions["system"] = agentPrompt;
@@ -1358,12 +831,47 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 hookServer.clearReminders(agySessionId);
               }
             } else {
-              const created = await conn.sessionNew({
-                cwd,
-                mcpServers: [],
-              });
-              agySessionId = created.sessionId;
-              loadedAgySessions.add(agySessionId);
+              let forkedSessionId: string | undefined;
+              let forkParent: ReturnType<typeof syncStore.findForkParent>;
+              if (!prevSync && conn.supportsSessionFork()) {
+                forkParent = syncStore.findForkParent(syncMessages, {
+                  excludeSessionId: ocSessionId,
+                  agent,
+                });
+                if (forkParent) {
+                  try {
+                    const forked = await conn.sessionFork({
+                      sessionId: forkParent.agySessionId,
+                      cwd,
+                      mcpServers: [],
+                    });
+                    forkedSessionId = forked.sessionId;
+                  } catch {
+                    // Parent ACP session expired or unavailable; fall back to session/new.
+                  }
+                }
+              }
+              if (forkedSessionId) {
+                agySessionId = forkedSessionId;
+                loadedAgySessions.add(agySessionId);
+                continueSession = true;
+                if (forkParent?.instructionHashes && state) {
+                  const forkReminder = diffTurnRemindersFromHashes(
+                    forkParent.instructionHashes,
+                    state.instructions,
+                  );
+                  if (forkReminder) {
+                    reminder = forkReminder;
+                  }
+                }
+              } else {
+                const created = await conn.sessionNew({
+                  cwd,
+                  mcpServers: [],
+                });
+                agySessionId = created.sessionId;
+                loadedAgySessions.add(agySessionId);
+              }
             }
 
             if (!continueSession && state) {
@@ -1538,8 +1046,6 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
     return async () => {
       unsubscribePendingToolCalls();
-      bridgedToolResults.clear();
-      approvedNativeRunCommands.clear();
       await Promise.allSettled(registrations.map((r) => r.dispose()));
       await processManager.disposeAll();
       pending.clear("Plugin shutting down");

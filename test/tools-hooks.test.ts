@@ -21,12 +21,8 @@ import {
 } from "../src/hooks/index.js";
 import {
   extractReadFilePath,
-  extractRunCommandLine,
-  formatBridgedToolOutput,
-  isAllowedReadOnlyRunCommand,
   isInternalMcpSchemaPath,
   isNativeReadFileAllowed,
-  mapReadFileArgsToOpencodeRead,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -842,10 +838,7 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     >;
     const pluginHooks = hooksJson[HOOK_PLUGIN_NAME];
     expect(pluginHooks?.PreToolUse).toBeDefined();
-    expect(pluginHooks?.PostToolUse).toEqual([
-      expect.objectContaining({ matcher: "read_file" }),
-      expect.objectContaining({ matcher: "run_command" }),
-    ]);
+    expect(pluginHooks?.PostToolUse).toBeUndefined();
     expect(pluginHooks?.PostInvocation).toBeDefined();
     expect(pluginHooks?.PreInvocation).toBeUndefined();
     expect(pluginHooks?.SessionStart).toBeUndefined();
@@ -883,13 +876,16 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     expect(extractReadFilePath({ file_path: "/work/doc.pdf" })).toBe("/work/doc.pdf");
     expect(extractReadFilePath({})).toBeUndefined();
 
-    // Media files allowed (case-insensitive)
+    // Media & Office/spreadsheet files allowed (case-insensitive)
     for (const p of [
       "/work/video.mp4",
       "/work/VIDEO.MOV",
       "/work/audio.wav",
       "/work/voice.m4a",
       "/work/spec.pdf",
+      "/work/report.docx",
+      "/work/budget.XLSX",
+      "/work/slides.pptx",
       "/work/shot.png",
       "/work/photo.WEBP",
     ]) {
@@ -925,104 +921,6 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
       "/work/src",
     ]) {
       expect(isNativeReadFileAllowed(p, geminiHome)).toBe(false);
-    }
-
-    // Argument mapping read_file -> OpenCode read
-    expect(mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts" })).toEqual({
-      path: "/work/a.ts",
-    });
-    expect(
-      mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts", StartLine: 10, EndLine: 25 }),
-    ).toEqual({
-      path: "/work/a.ts",
-      offset: 10,
-      limit: 16,
-    });
-    expect(mapReadFileArgsToOpencodeRead("/work/a.ts", { EndLine: 50 })).toEqual({
-      path: "/work/a.ts",
-      limit: 50,
-    });
-    expect(formatBridgedToolOutput("plain")).toBe("plain");
-    expect(
-      formatBridgedToolOutput([
-        { type: "text", text: "line 1" },
-        { type: "text", text: "line 2" },
-      ]),
-    ).toBe("line 1\nline 2");
-    expect(formatBridgedToolOutput([{ type: "media", mime: "image/png" }])).toBeUndefined();
-  });
-
-  test("read-only run_command policy allows safe commands/pipes and denies writes, compounds, and expansions", () => {
-    expect(extractRunCommandLine({ CommandLine: "  ls -la  " })).toBe("ls -la");
-    expect(extractRunCommandLine({ command: "git status" })).toBe("git status");
-    expect(extractRunCommandLine({ cmd: "pwd" })).toBe("pwd");
-    expect(extractRunCommandLine({})).toBeUndefined();
-
-    // Allowed read-only single commands & safe pipe chains
-    for (const cmd of [
-      "grep -rn PROVIDER_ID src",
-      'grep -rn --include="*.ts" PROVIDER_ID src | head -n 20',
-      "grep -rn PROVIDER_ID src 2>/dev/null | head -n 5",
-      'grep "foo$" src/index.ts',
-      "grep '^export ' src/index.ts | wc -l",
-      'grep "a>b" src/index.ts',
-      "ls -la src | wc -l",
-      "cat package.json | jq '.version'",
-      "head -n 30 src/index.ts",
-      "tail -n 20 src/index.ts",
-      "git status --short",
-      "git --no-pager log -n 5 --oneline",
-      "git diff --stat HEAD~1",
-      "git show HEAD:package.json | head -n 5",
-      "git ls-files src",
-      "git rev-parse --short HEAD",
-    ]) {
-      expect(isAllowedReadOnlyRunCommand(cmd)).toBe(true);
-    }
-
-    // Denied: compound operators, redirects (including partially quoted), subshells, expansions, writes, non-allowlisted cmds
-    for (const cmd of [
-      "",
-      "   ",
-      "git status && git log -n 2",
-      "ls || echo fail",
-      "ls; rm -rf /tmp/x",
-      "ls &",
-      "ls\nrm -rf /tmp/x",
-      "echo hi > /tmp/out",
-      "echo hi >> /tmp/out",
-      'echo hi>"/tmp/out"',
-      'echo hi 2>"/dev/null"',
-      "cat < /etc/passwd",
-      "grep $(whoami) src",
-      "grep `whoami` src",
-      'echo "$OPENCODE_AGY_HOOK_TOKEN"',
-      "echo $HOME",
-      "(ls)",
-      "ls |",
-      "| ls",
-      "ls || wc -l",
-      "grep 'unclosed",
-      "FOO=bar grep x src",
-      "/bin/ls",
-      "./script.sh",
-      "rm -rf /tmp/x",
-      "curl https://example.com",
-      "rg PROVIDER_ID src",
-      "find src -name '*.ts'",
-      "sed -i 's/a/b/' file.ts",
-      "printenv",
-      "tail -f /var/log/syslog",
-      "tail -n 10 -F app.log",
-      "git commit -m test",
-      "git push origin main",
-      "git checkout -b x",
-      "git -c core.pager=sh log",
-      "git --exec-path=/tmp status",
-      "git diff --output=/tmp/patch",
-      "git diff --ext-diff",
-    ]) {
-      expect(isAllowedReadOnlyRunCommand(cmd)).toBe(false);
     }
   });
 });

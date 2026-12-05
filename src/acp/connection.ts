@@ -76,6 +76,12 @@ export interface AcpSessionLoadParams {
   mcpServers?: AcpMcpServerConfig[];
 }
 
+export interface AcpSessionForkParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: AcpMcpServerConfig[];
+}
+
 export interface AcpPromptContent {
   type: "text" | "image" | "resource";
   text?: string;
@@ -206,6 +212,7 @@ export class AcpConnection {
   private stdoutDecoder = new StringDecoder("utf8");
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly updateListeners = new Set<(params: AcpSessionUpdateParams) => void>();
+  private agentCapabilities?: AcpAgentCapabilities;
   private closed = false;
 
   constructor(options: AcpConnectionOptions) {
@@ -289,11 +296,17 @@ export class AcpConnection {
 
   async initialize(params?: Partial<AcpInitializeParams>): Promise<AcpInitializeResult> {
     await this.start();
-    return this.request<AcpInitializeResult>("initialize", {
+    const result = await this.request<AcpInitializeResult>("initialize", {
       protocolVersion: params?.protocolVersion ?? 1,
-      clientInfo: params?.clientInfo ?? { name: "agy-acp-opencode-provider", version: "0.1.0" },
+      clientInfo: params?.clientInfo ?? { name: "agy-acp-opencode-provider", version: "0.1.8" },
       clientCapabilities: params?.clientCapabilities ?? {},
     });
+    this.agentCapabilities = result.agentCapabilities;
+    return result;
+  }
+
+  supportsSessionFork(): boolean {
+    return Boolean(this.agentCapabilities?.sessionCapabilities?.fork);
   }
 
   async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionNewResult> {
@@ -307,6 +320,14 @@ export class AcpConnection {
 
   async sessionLoad(params: AcpSessionLoadParams): Promise<unknown> {
     return this.request("session/load", {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? [],
+    });
+  }
+
+  async sessionFork(params: AcpSessionForkParams): Promise<AcpSessionNewResult> {
+    return this.request<AcpSessionNewResult>("session/fork", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
