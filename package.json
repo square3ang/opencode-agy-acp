@@ -1,6 +1,6 @@
 {
   "name": "agy-acp-opencode-provider",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "External OpenCode v2.4.3 provider plugin wrapping agy acp",
   "license": "MIT",
   "repository": {

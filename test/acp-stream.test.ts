@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { APICallError, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import {
+  APICallError,
+  type LanguageModelV3,
+  type LanguageModelV3Prompt,
+  type LanguageModelV3StreamPart,
+} from "@ai-sdk/provider";
+import agyAcpPlugin, { AGY_ACP_AUTO_COMPACT_CONTEXT_CAP, PROVIDER_ID } from "../src/index.js";
 import {
   AcpConnection,
   AcpProcessManager,
@@ -1432,5 +1439,439 @@ describe("ponytail-audit fixes (stream, connection, manager)", () => {
       { lastTurnOnly: true },
     );
     expect(sysUser).toEqual([{ type: "text", text: "ONLY_USER" }]);
+  });
+
+  test("compaction hook runs OpenCode summary on warm ACP session via continueSession then resets syncStore", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-compact-test-"));
+    const geminiHome = join(dir, "gemini-home");
+    const fakeAgy = join(dir, "fake-agy.mjs");
+    const logPath = join(dir, "rpc-log.jsonl");
+
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+let seq = 0;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ method: req.method, params: req.params }) + "\\n");
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: {} } } }) + "\\n");
+  } else if (req.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "agy-" + (++seq) } }) + "\\n");
+  } else if (req.method === "session/set_config_option") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
+  } else if (req.method === "session/prompt") {
+    const text = (req.params?.prompt?.[0]?.text || "").includes("Summarize") ? "REAL_SUMMARY_TEXT" : "TURN_OK";
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: req.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const hooks: Record<string, (input: any) => Promise<void> | void> = {};
+    const registeredModels: Array<{ id: string; limit: { context: number; output: number } }> = [];
+    let getLanguageModel: ((id: string) => LanguageModelV3) | undefined;
+    const fakeCtx = {
+      options: { geminiHome, agyBinary: fakeAgy, idleTimeoutMs: 60_000 },
+      location: { directory: dir },
+      permission: { assert: async () => {} },
+      provider: {
+        transform: async (fn: (editor: { add: (entry: { models: typeof registeredModels }) => void }) => void) => {
+          fn({ add: (entry) => registeredModels.push(...entry.models) });
+          return { dispose: async () => {} };
+        },
+      },
+      integration: { transform: async () => ({ dispose: async () => {} }) },
+      session: {
+        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+          hooks[name] = fn;
+          return { dispose: async () => {} };
+        },
+      },
+      aisdk: {
+        hook: async (name: string, fn: (input: any) => void) => {
+          if (name === "sdk") {
+            const box: { sdk?: { languageModel: (id: string) => LanguageModelV3 } } = {};
+            fn(box);
+            getLanguageModel = box.sdk?.languageModel;
+          }
+          return { dispose: async () => {} };
+        },
+      },
+    };
+
+    const dispose = await agyAcpPlugin.setup(fakeCtx as never);
+    try {
+      // Temporary 512k cap on 1M Gemini models so OpenCode compacts before agy acp's 512k auto-compact.
+      expect(registeredModels.find((m) => m.id === "gemini-4-neon")?.limit.context).toBe(
+        AGY_ACP_AUTO_COMPACT_CONTEXT_CAP,
+      );
+      expect(registeredModels.find((m) => m.id === "claude-opus-5-5")?.limit.context).toBe(200_000);
+
+      const lm = getLanguageModel!("gemini-4-neon");
+
+      // 1. Initial normal turn on agent "build" -> creates agy-1.
+      const ctxInput: Record<string, any> = {
+        sessionID: "oc-1",
+        agent: "build",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "default" },
+        system: [{ text: "Build agent prompt" }],
+        tools: {},
+        options: {},
+      };
+      await hooks.context!(ctxInput);
+      const t1 = await lm.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "OLD_HISTORY_SECRET" }] }],
+        providerOptions: { [PROVIDER_ID]: ctxInput.options },
+      });
+      expect(t1.content).toEqual([{ type: "text", text: "TURN_OK" }]);
+
+      // 2. OpenCode compaction hook runs with compaction agent -> must route to warm agy-1 without replay.
+      const compactInput: Record<string, any> = {
+        sessionID: "oc-1",
+        agent: "compaction",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "high" },
+        system: [{ text: "COMPACTION_SYS_RULES" }],
+        tools: {},
+        options: {},
+      };
+      await hooks.compaction!(compactInput);
+      expect(compactInput.result).toBeUndefined();
+      expect(compactInput.options).toEqual({
+        sessionId: "oc-1",
+        compaction: true,
+        agent: "build",
+        effort: "high",
+      });
+
+      const compactRes = await lm.doGenerate({
+        prompt: [
+          { role: "system", content: "COMPACTION_SYS_RULES" },
+          { role: "user", content: [{ type: "text", text: "OLD_HISTORY_SECRET" }] },
+          { role: "assistant", content: [{ type: "text", text: "TURN_OK" }] },
+          { role: "user", content: [{ type: "text", text: "Summarize our conversation." }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: compactInput.options },
+      });
+      expect(compactRes.content).toEqual([{ type: "text", text: "REAL_SUMMARY_TEXT" }]);
+
+      // 3. Post-compaction turn -> syncStore was deleted in onTurnEnd, so a fresh agy-2 is created.
+      const postCtx: Record<string, any> = {
+        sessionID: "oc-1",
+        agent: "build",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "default" },
+        system: [{ text: "Build agent prompt" }],
+        tools: {},
+        options: {},
+      };
+      await hooks.context!(postCtx);
+      await lm.doGenerate({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "REAL_SUMMARY_TEXT" }] },
+          { role: "user", content: [{ type: "text", text: "Continue work" }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: postCtx.options },
+      });
+
+      const rpcs = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; params?: any });
+      const prompts = rpcs.filter((r) => r.method === "session/prompt");
+      expect(rpcs.filter((r) => r.method === "session/new")).toHaveLength(2);
+      expect(prompts).toHaveLength(3);
+      // Turn 1 & compaction share warm agy-1; post-compaction uses fresh agy-2.
+      expect(prompts[0]!.params.sessionId).toBe("agy-1");
+      expect(prompts[1]!.params.sessionId).toBe("agy-1");
+      expect(prompts[2]!.params.sessionId).toBe("agy-2");
+      // Compaction prompt sent compaction system rules + prompt only (no history replay).
+      const compactSent = prompts[1]!.params.prompt[0].text as string;
+      expect(compactSent).toContain("COMPACTION_SYS_RULES");
+      expect(compactSent).toContain("Summarize our conversation.");
+      expect(compactSent).not.toContain("OLD_HISTORY_SECRET");
+    } finally {
+      if (typeof dispose === "function") await dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("compaction forks ACP session when session/fork is supported so live session survives background precompute", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-compact-fork-test-"));
+    const geminiHome = join(dir, "gemini-home");
+    const fakeAgy = join(dir, "fake-agy.mjs");
+    const logPath = join(dir, "rpc-log.jsonl");
+
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+let seq = 0;
+let forkSeq = 0;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ method: req.method, params: req.params }) + "\\n");
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }) + "\\n");
+  } else if (req.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "agy-" + (++seq) } }) + "\\n");
+  } else if (req.method === "session/fork") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "agy-fork-" + (++forkSeq) } }) + "\\n");
+  } else if (req.method === "session/set_config_option") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
+  } else if (req.method === "session/prompt") {
+    const text = (req.params?.prompt?.[0]?.text || "").includes("Summarize") ? "FORK_SUMMARY" : "TURN_OK";
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: req.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const hooks: Record<string, (input: any) => Promise<void> | void> = {};
+    let getLanguageModel: ((id: string) => LanguageModelV3) | undefined;
+    const fakeCtx = {
+      options: { geminiHome, agyBinary: fakeAgy, idleTimeoutMs: 60_000 },
+      location: { directory: dir },
+      permission: { assert: async () => {} },
+      provider: { transform: async () => ({ dispose: async () => {} }) },
+      integration: { transform: async () => ({ dispose: async () => {} }) },
+      session: {
+        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+          hooks[name] = fn;
+          return { dispose: async () => {} };
+        },
+      },
+      aisdk: {
+        hook: async (name: string, fn: (input: any) => void) => {
+          if (name === "sdk") {
+            const box: { sdk?: { languageModel: (id: string) => LanguageModelV3 } } = {};
+            fn(box);
+            getLanguageModel = box.sdk?.languageModel;
+          }
+          return { dispose: async () => {} };
+        },
+      },
+    };
+
+    const dispose = await agyAcpPlugin.setup(fakeCtx as never);
+    try {
+      const lm = getLanguageModel!("gemini-4-neon");
+      const mkCtx = () => ({
+        sessionID: "oc-fork",
+        agent: "build",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "default" },
+        system: [{ text: "Build agent prompt" }],
+        tools: {},
+        options: {} as Record<string, any>,
+      });
+
+      // 1. Primary turn creates agy-1.
+      const c1 = mkCtx();
+      await hooks.context!(c1);
+      await lm.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "TURN_1_SECRET" }] }],
+        providerOptions: { [PROVIDER_ID]: c1.options },
+      });
+
+      // 2. Background precompute compaction forks agy-1 -> agy-fork-1 without touching agy-1.
+      const compactInput: Record<string, any> = {
+        sessionID: "oc-fork",
+        agent: "compaction",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "default" },
+        system: [{ text: "COMPACTION_RULES" }],
+        tools: {},
+        options: {},
+      };
+      await hooks.compaction!(compactInput);
+      await lm.doGenerate({
+        prompt: [
+          { role: "system", content: "COMPACTION_RULES" },
+          { role: "user", content: [{ type: "text", text: "TURN_1_SECRET" }] },
+          { role: "assistant", content: [{ type: "text", text: "TURN_OK" }] },
+          { role: "user", content: [{ type: "text", text: "Summarize our conversation." }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: compactInput.options },
+      });
+
+      // 3. Continuing primary turn before swap-in must still reuse warm agy-1!
+      const c2 = mkCtx();
+      await hooks.context!(c2);
+      await lm.doGenerate({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "TURN_1_SECRET" }] },
+          { role: "assistant", content: [{ type: "text", text: "TURN_OK" }] },
+          { role: "user", content: [{ type: "text", text: "FOLLOWUP_BEFORE_SWAP" }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: c2.options },
+      });
+
+      // 4. After checkpoint swap-in, history diverges -> creates fresh agy-2.
+      const c3 = mkCtx();
+      await hooks.context!(c3);
+      await lm.doGenerate({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "<conversation-checkpoint>FORK_SUMMARY</conversation-checkpoint>" }] },
+          { role: "user", content: [{ type: "text", text: "NEXT_AFTER_SWAP" }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: c3.options },
+      });
+
+      const rpcs = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; params?: any });
+      const prompts = rpcs.filter((r) => r.method === "session/prompt");
+      expect(rpcs.filter((r) => r.method === "session/fork")).toHaveLength(1);
+      expect(prompts.map((p) => p.params.sessionId)).toEqual([
+        "agy-1",
+        "agy-fork-1",
+        "agy-1",
+        "agy-2",
+      ]);
+      expect(prompts[1]!.params.prompt[0].text as string).not.toContain("TURN_1_SECRET");
+    } finally {
+      if (typeof dispose === "function") await dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("batches rapid parallel MCP tool calls into a single AI SDK stream and resumes with all results", async () => {
+    const pending = createPendingToolStore();
+    const resolvedOutputs: string[] = [];
+
+    const spawnProcess: AcpSpawnFn = () =>
+      new FakeAcpChild((req, send) => {
+        if (req.method === "initialize") {
+          send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+        } else if (req.method === "session/new") {
+          send({ jsonrpc: "2.0", id: req.id, result: { sessionId: "sess-batch-1" } });
+        } else if (req.method === "session/prompt") {
+          const sid = String(req.params?.sessionId);
+          // Emit 3 parallel MCP tool calls within 5ms.
+          for (const [idx, name] of ["read", "grep", "glob"].entries()) {
+            setTimeout(() => {
+              send({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: `tc-par-${idx + 1}`,
+                    name: `mcp_opencode-tools_${name}`,
+                    args: { n: idx + 1 },
+                  },
+                },
+              });
+            }, idx * 2);
+          }
+          void Promise.all([
+            pending.waitForResult({ toolCallId: "tc-par-1", conversationId: sid, toolName: "read", args: { n: 1 } }),
+            pending.waitForResult({ toolCallId: "tc-par-2", conversationId: sid, toolName: "grep", args: { n: 2 } }),
+            pending.waitForResult({ toolCallId: "tc-par-3", conversationId: sid, toolName: "glob", args: { n: 3 } }),
+          ]).then((results) => {
+            for (const r of results) resolvedOutputs.push(String(r.output));
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ALL_3_DONE" } },
+              },
+            });
+            send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+          });
+        }
+      });
+
+    const conn = new AcpConnection({
+      cwd: "/tmp/project",
+      geminiHome: "/tmp/gemini-home",
+      spawnProcess,
+    });
+    await conn.initialize();
+    const { sessionId } = await conn.sessionNew({ cwd: "/tmp/project" });
+
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      pending,
+      toolBatchDelayMs: 25,
+      resolveSession: () => ({ transport: conn, sessionId }),
+    });
+
+    const turn1 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Run 3 tools in parallel" }] }],
+    });
+    const parts1 = await collectStream(turn1.stream);
+    const toolCalls = parts1.filter((p) => p.type === "tool-call");
+    expect(toolCalls).toHaveLength(3);
+    expect(toolCalls.map((p) => (p.type === "tool-call" ? p.toolCallId : ""))).toEqual([
+      "tc-par-1",
+      "tc-par-2",
+      "tc-par-3",
+    ]);
+
+    const turn2 = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Run 3 tools in parallel" }] },
+        {
+          role: "tool",
+          content: [
+            { type: "tool-result", toolCallId: "tc-par-1", toolName: "read", output: { type: "text", value: "r1" } },
+            { type: "tool-result", toolCallId: "tc-par-2", toolName: "grep", output: { type: "text", value: "r2" } },
+            { type: "tool-result", toolCallId: "tc-par-3", toolName: "glob", output: { type: "text", value: "r3" } },
+          ],
+        },
+      ],
+    });
+    const parts2 = await collectStream(turn2.stream);
+    expect(
+      parts2
+        .filter((p) => p.type === "text-delta")
+        .map((p) => (p.type === "text-delta" ? p.delta : ""))
+        .join(""),
+    ).toBe("ALL_3_DONE");
+    expect(resolvedOutputs).toEqual(["r1", "r2", "r3"]);
+    await conn.close();
+  });
+
+  test("formatPromptToAcpContent with catchUpFromIndex sends only missed delta messages on warm sessions", () => {
+    const content = formatPromptToAcpContent(
+      [
+        { role: "user", content: [{ type: "text", text: "EARLIER_TURN_ALREADY_IN_ACP" }] },
+        { role: "assistant", content: [{ type: "text", text: "EARLIER_REPLY" }] },
+        { role: "user", content: [{ type: "text", text: "MISSED_USER_MSG" }] },
+        { role: "assistant", content: [{ type: "text", text: "MISSED_ASSISTANT_REPLY" }] },
+        { role: "user", content: [{ type: "text", text: "CURRENT_USER_MSG" }] },
+      ],
+      { lastTurnOnly: true, catchUpFromIndex: 2, reminder: "<system-reminder>R</system-reminder>" },
+    );
+    const text = content[0]?.text ?? "";
+    expect(text).not.toContain("EARLIER_TURN_ALREADY_IN_ACP");
+    expect(text).not.toContain("EARLIER_REPLY");
+    expect(text).toContain("<system-reminder>R</system-reminder>");
+    expect(text).toContain("MISSED_USER_MSG");
+    expect(text).toContain("MISSED_ASSISTANT_REPLY");
+    expect(text).toContain("CURRENT_USER_MSG");
   });
 });

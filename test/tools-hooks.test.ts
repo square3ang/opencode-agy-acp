@@ -22,8 +22,11 @@ import {
 } from "../src/hooks/index.js";
 import {
   extractReadFilePath,
+  formatBridgedToolOutput,
   isInternalMcpSchemaPath,
+  isInternalStepOutputPath,
   isNativeReadFileAllowed,
+  mapReadFileArgsToOpencodeRead,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -841,7 +844,9 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     expect(pluginHooks?.PreToolUse).toEqual([
       expect.objectContaining({ matcher: NATIVE_PRE_TOOL_USE_MATCHER }),
     ]);
-    expect(pluginHooks?.PostToolUse).toBeUndefined();
+    expect(pluginHooks?.PostToolUse).toEqual([
+      expect.objectContaining({ matcher: "read_file" }),
+    ]);
     expect(pluginHooks?.PostInvocation).toBeDefined();
     expect(pluginHooks?.PreInvocation).toBeUndefined();
     expect(pluginHooks?.SessionStart).toBeUndefined();
@@ -914,7 +919,46 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     expect(isInternalMcpSchemaPath(traversal, geminiHome)).toBe(false);
     expect(isNativeReadFileAllowed(traversal, geminiHome)).toBe(false);
 
-    // Text, code, config, SVG, and directories denied
+    // Internal spilled step output files allowed (no traversal escape or transcript access)
+    const stepOutput = join(
+      geminiHome,
+      "antigravity-cli",
+      "brain",
+      "conv-123",
+      ".system_generated",
+      "steps",
+      "42",
+      "output.txt",
+    );
+    expect(isInternalStepOutputPath(stepOutput, geminiHome)).toBe(true);
+    expect(isNativeReadFileAllowed(stepOutput, geminiHome)).toBe(true);
+
+    const transcriptFile = join(
+      geminiHome,
+      "antigravity-cli",
+      "brain",
+      "conv-123",
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    expect(isInternalStepOutputPath(transcriptFile, geminiHome)).toBe(false);
+    expect(isNativeReadFileAllowed(transcriptFile, geminiHome)).toBe(false);
+
+    const stepTraversal = join(
+      geminiHome,
+      "antigravity-cli",
+      "brain",
+      "conv-123",
+      ".system_generated",
+      "steps",
+      "..",
+      "logs",
+      "transcript.jsonl",
+    );
+    expect(isInternalStepOutputPath(stepTraversal, geminiHome)).toBe(false);
+
+    // Text, code, config, SVG, and directories denied for direct native read (bridged via OpenCode read)
     for (const p of [
       "/work/src/index.ts",
       "/work/package.json",
@@ -925,5 +969,19 @@ describe("HookServer + client.mjs roundtrip & installHooksPlugin", () => {
     ]) {
       expect(isNativeReadFileAllowed(p, geminiHome)).toBe(false);
     }
+
+    // Argument mapping read_file -> OpenCode read
+    expect(mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts" })).toEqual({
+      path: "/work/a.ts",
+    });
+    expect(
+      mapReadFileArgsToOpencodeRead("/work/a.ts", { Path: "/work/a.ts", StartLine: 10, EndLine: 25 }),
+    ).toEqual({
+      path: "/work/a.ts",
+      offset: 10,
+      limit: 16,
+    });
+    expect(formatBridgedToolOutput("plain")).toBe("plain");
+    expect(formatBridgedToolOutput([{ type: "text", text: "line 1" }])).toBe("line 1");
   });
 });

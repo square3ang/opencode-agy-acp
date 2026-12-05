@@ -7,8 +7,6 @@ export interface AgyProviderConfig {
   agyBinary: string;
   /** Value for AGY_CLI_AUTO_COMPACT_OVERRIDE (default: "95%"). */
   autoCompactOverride: string;
-  /** When true, delegate compaction to agy's `/compact` slash command instead of OpenCode summary. */
-  compactDelegation: boolean;
   /** Idle timeout in milliseconds before reaping an inactive agy acp process. */
   idleTimeoutMs: number;
   /** Enable verbose debug logging. */

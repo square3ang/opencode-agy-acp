@@ -11,11 +11,11 @@ An external [OpenCode](https://opencode.ai) v2 provider plugin that wraps Google
 ### Key Features
 
 - **Isolated `agy` environment (`--gemini-dir`):** Keeps OpenCode sessions isolated from your global `~/.gemini/config/` rules, skills, plugins, and MCP servers (`~/.local/share/opencode/agy` by default).
-- **OpenCode-native MCP tools + multimodal `read_file`:** Generates per-agent `agent.md` with `tools: ["read_file"]` and routes all workspace reads, searches, edits, writes, shell commands, and subagents directly through OpenCode's eager HTTP MCP server (`opencode-tools`, preserving native UI cards, permissions, `AGENTS.md` discovery, and history with zero per-call hook process spawns on eager MCP tools). Native `read_file` is reserved for binary media and Office documents OpenCode `read` cannot parse (video, audio, PDF, raster images, `.docx`/`.xlsx`/`.pptx`) after OpenCode permission checks.
+- **OpenCode-native MCP tools + un-truncated `read_file`:** Generates per-agent `agent.md` with `tools: ["read_file"]` and routes edits, writes, searches, shell commands, and subagents directly through OpenCode's eager HTTP MCP server (`opencode-tools`, with zero `PreToolUse` hook spawns on eager MCP tools and parallel tool-call batching into a single OpenCode step). Existing file reads via `read_file` bypass `agy`'s ~10KB MCP output truncation while `PreToolUse` + `PostToolUse` bridge them through OpenCode's `read` tool (preserving UI cards, permissions, and `AGENTS.md` discovery); binary media, Office documents (`.docx`/`.xlsx`/`.pptx`), and spilled `.system_generated/steps/.../output.txt` files run natively through `read_file`.
 - **Deterministic tool-call matching:** Correlates ACP `tool_call`, `PreToolUse` hooks (via Unix domain socket IPC), and HTTP MCP `tools/call` using `toolCallId`, `(conversationId, stepIdx)` from `progressToken`, and normalized argument hashes.
 - **In-OpenCode Google login:** Registers an `oauth` (`mode: "code"`) integration that drives `agy acp --login` directly from `opencode auth login agy-acp` or `/connect`.
 - **Effort selector:** Exposes base models (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `claude-opus-5-5`, `claude-sonnet-5-5`) with OpenCode `variants` (`low`, `medium`, `high`, and `xhigh` where supported) mapped to ACP `session/set_config_option`.
-- **History sync, `session/fork` & compaction:** Fingerprints OpenCode message history (`continue` / `catch-up` / `changed` / `fresh`), persists session mappings for `session/load` recovery, branches forked OpenCode sessions via ACP `session/fork` without history replay when supported (`agy >= 1.5.23`), raises `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%`, and supports OpenCode-driven compaction (or optional `/compact` delegation).
+- **History sync, `session/fork` & compaction:** Fingerprints OpenCode message history (`continue` / `catch-up` / `changed` / `fresh`), persists session mappings for `session/load` recovery, branches forked OpenCode sessions via ACP `session/fork` without history replay when supported (`agy >= 1.5.23`), and runs OpenCode compaction on a forked/warm ACP session. As a temporary workaround while `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE` and auto-compacts at 512K, advertised model context is capped at `512_000` so OpenCode's compaction triggers first.
 
 ## Requirements
 
@@ -100,7 +100,6 @@ You can pass optional settings under `plugins[].options` in `opencode.json`:
 | `geminiHome` | `~/.local/share/opencode/agy` | Isolated `--gemini-dir` path for configs, agents, and hooks |
 | `agyBinary` | `"agy"` | Path to the `agy` CLI binary |
 | `autoCompactOverride` | `"95%"` | Value for `AGY_CLI_AUTO_COMPACT_OVERRIDE` |
-| `compactDelegation` | `false` | Delegate OpenCode compaction directly to `/compact` |
 | `idleTimeoutMs` | `300000` | Idle timeout before reaping unused `agy acp` processes |
 | `debug` | `false` | Enable debug logging to stderr |
 | `includeDefaultCustomizations` | `false` | Pass `--include-default-customizations=true` to `agy acp` (default `false` for isolation) |

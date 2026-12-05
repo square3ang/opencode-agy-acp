@@ -141,6 +141,16 @@ describe("classifySync", () => {
     const identical = classifySync(prev, base);
     expect(identical.decision).toBe("continue");
     expect(identical.deltaStartIndex).toBe(2);
+
+    // Pre-reply snapshot (ends with user) followed by [assistant, user] on the next turn.
+    const preReply = makePrevState([{ role: "user", content: "hi" }]);
+    const nextTurnAfterReply = classifySync(preReply, [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+      { role: "user", content: "next" },
+    ]);
+    expect(nextTurnAfterReply.decision).toBe("continue");
+    expect(nextTurnAfterReply.deltaStartIndex).toBe(1);
   });
 
   test("returns catch-up for small multi-turn append within catchUpLimit", () => {
@@ -361,5 +371,58 @@ describe("SyncStore persistence & subagent cleanup", () => {
     expect(
       store.findForkParent([{ role: "user", content: "q1" }], { excludeSessionId: "oc-new" }),
     ).toBeUndefined();
+  });
+
+  test("classifySync tolerates pruned old tool outputs and consecutive user/background-result tails", () => {
+    const history: SyncMessage[] = [
+      { role: "user", content: "check files" },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "t1", toolName: "read" }] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "t1",
+            toolName: "read",
+            output: { type: "text", value: "large file body..." },
+          },
+        ],
+      },
+      { role: "assistant", content: "checked" },
+      { role: "user", content: "next" },
+    ];
+    const prev = makePrevState(history);
+
+    // OpenCode prunes old tool output in place + appends assistant reply + background-result + user message.
+    const next: SyncMessage[] = [
+      history[0]!,
+      history[1]!,
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "t1",
+            toolName: "read",
+            output: { type: "text", value: "[Old tool result content cleared]" },
+          },
+        ],
+      },
+      history[3]!,
+      history[4]!,
+      { role: "assistant", content: "done" },
+      { role: "user", content: "<background-result>subagent finished</background-result>" },
+      { role: "user", content: "continue please" },
+    ];
+    const res = classifySync(prev, next);
+    expect(res.decision).toBe("continue");
+    expect(res.deltaStartIndex).toBe(5);
+
+    // Non-pruned modification of a user message must still trigger "changed".
+    const editedUser: SyncMessage[] = [
+      { role: "user", content: "EDITED" },
+      ...next.slice(1),
+    ];
+    expect(classifySync(prev, editedUser).decision).toBe("changed");
   });
 });

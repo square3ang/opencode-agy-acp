@@ -93,7 +93,8 @@ export async function installHooksPlugin(
   };
 
   // Register only the hooks the provider actually uses:
-  // - PreToolUse (native tools + call_mcp_tool): media-only read_file gating (0 spawns on eager MCP tools)
+  // - PreToolUse (native tools + call_mcp_tool): media/step-output + text read_file bridge (0 spawns on eager MCP tools)
+  // - PostToolUse (read_file only): overwriteResult with OpenCode `read` output (46KB+ without MCP 10KB truncation)
   // - PostInvocation: mid-turn reminder and steering injection
   const hooksConfig = {
     [HOOK_PLUGIN_NAME]: {
@@ -101,6 +102,12 @@ export async function installHooksPlugin(
         {
           matcher: NATIVE_PRE_TOOL_USE_MATCHER,
           hooks: [preToolHandler],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: "read_file",
+          hooks: [handler],
         },
       ],
       PostInvocation: [handler],

@@ -56,18 +56,43 @@ export function fingerprintHistory(messages: readonly SyncMessage[]): {
   return { fingerprint, messageHashes };
 }
 
+const PRUNED_TOOL_MARKER = "[Old tool result content cleared]";
+
+function containsPrunedToolMarker(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.includes(PRUNED_TOOL_MARKER);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsPrunedToolMarker);
+  }
+  if (value && typeof value === "object") {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (containsPrunedToolMarker(v)) return true;
+    }
+  }
+  return false;
+}
+
+function isPrunedToolMessage(message: SyncMessage | undefined): boolean {
+  return message?.role === "tool" && containsPrunedToolMarker(message.content);
+}
+
 function isContinuationTail(tail: readonly SyncMessage[]): boolean {
   if (tail.length === 0) return true;
-  if (tail.length === 1) {
-    const role = tail[0]?.role;
-    return role === "user" || role === "tool";
-  }
-  // Multiple tool results (and optional trailing user message) count as one continuation turn.
-  for (let i = 0; i < tail.length; i++) {
+  // resolveSession snapshots syncStore before the assistant replies, so the next turn's
+  // tail starts with that single assistant reply before the new tool/user messages.
+  const start = tail[0]?.role === "assistant" ? 1 : 0;
+  if (start === tail.length) return true;
+  // Allow tool results followed by one or more user messages (e.g. <background-result>
+  // notifications or queued user messages) as a single continuation turn.
+  let sawUser = false;
+  for (let i = start; i < tail.length; i++) {
     const role = tail[i]?.role;
-    const isLast = i === tail.length - 1;
-    if (role === "tool") continue;
-    if (role === "user" && isLast) continue;
+    if (role === "tool" && !sawUser) continue;
+    if (role === "user") {
+      sawUser = true;
+      continue;
+    }
     return false;
   }
   return true;
@@ -97,6 +122,11 @@ export function classifySync(
 
   for (let i = 0; i < prevLen; i++) {
     if (prev.messageHashes[i] !== messageHashes[i]) {
+      // OpenCode prunes old tool outputs to "[Old tool result content cleared]" in place;
+      // tolerate pruned tool prefix entries instead of discarding the warm ACP session.
+      if (isPrunedToolMessage(nextMessages[i])) {
+        continue;
+      }
       return { decision: "changed", deltaStartIndex: 0, fingerprint, messageHashes };
     }
   }

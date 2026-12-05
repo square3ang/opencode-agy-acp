@@ -47,6 +47,11 @@ export interface AgySessionResolution {
   sessionId: string;
   /** True when reusing an already-warm ACP session (only send latest turn + reminder). */
   continueSession?: boolean;
+  /**
+   * Optional prompt index for catch-up continuation on a warm ACP session:
+   * sends all messages from this index onward instead of only the final turn.
+   */
+  catchUpFromIndex?: number;
   /** Initial session context prepended on fresh sessions. */
   initialContext?: string;
   /** Incremental reminder prepended on continuing turns. */
@@ -79,6 +84,8 @@ export interface AgyLanguageModelOptions {
   onRecordEvent?: (event: AcpRecordedEvent) => void;
   /** Timeout in ms to drain remaining ACP updates after session/cancel (default: 2000). */
   cancelDrainTimeoutMs?: number;
+  /** Coalescing window in ms to batch parallel tool calls into one OpenCode step (default: 25). */
+  toolBatchDelayMs?: number;
 }
 
 export interface ExtractedToolResult {
@@ -402,6 +409,7 @@ export function formatPromptToAcpContent(
     initialContext?: string;
     reminder?: string;
     lastTurnOnly?: boolean;
+    catchUpFromIndex?: number;
     maxReplayBytes?: number;
   } = {},
 ): AcpPromptContent[] {
@@ -412,32 +420,47 @@ export function formatPromptToAcpContent(
     if (opts.reminder?.trim()) {
       blocks.push(opts.reminder.trim());
     }
-    const trailingBlocks: string[] = [];
-    let sawUser = false;
-    let sawTool = false;
-    for (let i = prompt.length - 1; i >= 0; i--) {
-      const msg = prompt[i];
-      if (!msg) continue;
-      if (msg.role === "assistant") break;
-      if (msg.role === "tool") {
-        if (sawUser) break;
-        sawTool = true;
+    if (
+      opts.catchUpFromIndex !== undefined &&
+      opts.catchUpFromIndex >= 0 &&
+      opts.catchUpFromIndex < prompt.length
+    ) {
+      for (let i = opts.catchUpFromIndex; i < prompt.length; i++) {
+        const msg = prompt[i];
+        if (!msg) continue;
+        if (msg.role === "system") continue;
         const formatted = formatReplayMessage(msg, true);
-        if (formatted.text) trailingBlocks.unshift(formatted.text);
-        continue;
+        if (formatted.text) blocks.push(formatted.text);
+        if (formatted.images.length > 0) images.push(...formatted.images);
       }
-      if (sawTool) break;
-      if (msg.role === "user") {
-        sawUser = true;
-        const extracted = extractUserParts(msg.content);
-        if (extracted.text) trailingBlocks.unshift(extracted.text);
-        if (extracted.images.length > 0) images.unshift(...extracted.images);
-      } else if (msg.role === "system") {
-        if (sawUser) break;
-        if (msg.content.trim()) trailingBlocks.unshift(msg.content.trim());
+    } else {
+      const trailingBlocks: string[] = [];
+      let sawUser = false;
+      let sawTool = false;
+      for (let i = prompt.length - 1; i >= 0; i--) {
+        const msg = prompt[i];
+        if (!msg) continue;
+        if (msg.role === "assistant") break;
+        if (msg.role === "tool") {
+          if (sawUser) break;
+          sawTool = true;
+          const formatted = formatReplayMessage(msg, true);
+          if (formatted.text) trailingBlocks.unshift(formatted.text);
+          continue;
+        }
+        if (sawTool) break;
+        if (msg.role === "user") {
+          sawUser = true;
+          const extracted = extractUserParts(msg.content);
+          if (extracted.text) trailingBlocks.unshift(extracted.text);
+          if (extracted.images.length > 0) images.unshift(...extracted.images);
+        } else if (msg.role === "system") {
+          if (sawUser) break;
+          if (msg.content.trim()) trailingBlocks.unshift(msg.content.trim());
+        }
       }
+      blocks.push(...trailingBlocks);
     }
-    blocks.push(...trailingBlocks);
   } else {
     const rawContext = opts.initialContext?.trim() ?? "";
     const hasInitialContext = Boolean(rawContext);
@@ -613,6 +636,8 @@ interface ActiveTurn {
   usageUpdateCount: number;
   controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> | null;
   suspendedForToolCall: boolean;
+  toolBatchTimer: ReturnType<typeof setTimeout> | null;
+  toolBatchStartedAt: number | null;
   bufferedUpdates: AcpSessionUpdatePayload[];
   bufferedInterceptedTools: AcpToolCallEvent[];
   emittedToolCalls: Set<string>;
@@ -635,6 +660,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
   private readonly opts: AgyLanguageModelOptions;
   private readonly mcpToolPrefix: string;
   private readonly cancelDrainTimeoutMs: number;
+  private readonly toolBatchDelayMs: number;
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly lastSessionUsage = new Map<string, AcpRawUsage>();
 
@@ -644,6 +670,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
     this.provider = options.provider ?? "agy-acp";
     this.mcpToolPrefix = options.mcpToolPrefix ?? "mcp_opencode-tools_";
     this.cancelDrainTimeoutMs = options.cancelDrainTimeoutMs ?? 2000;
+    this.toolBatchDelayMs = options.toolBatchDelayMs ?? 25;
   }
 
   /**
@@ -803,11 +830,17 @@ export class AgyLanguageModel implements LanguageModelV3 {
           if (nextTool) this.emitInterceptedToolCall(turn, nextTool);
         }
 
-        if (turn.promptSettled && turn.controller && !turn.suspendedForToolCall) {
+        if (
+          turn.promptSettled &&
+          turn.controller &&
+          !turn.suspendedForToolCall &&
+          turn.toolBatchTimer === null
+        ) {
           this.finalizeTurn(turn);
         }
       },
       cancel: async () => {
+        this.clearToolBatchTimer(turn);
         if (!turn.suspendedForToolCall && !turn.promptSettled) {
           await this.cancelTurn(turn, "stream cancelled");
         }
@@ -895,6 +928,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       initialContext: resolved.initialContext,
       reminder: resolved.reminder,
       lastTurnOnly: resolved.continueSession,
+      catchUpFromIndex: resolved.catchUpFromIndex,
     });
 
     const turn: ActiveTurn = {
@@ -907,6 +941,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
       usageUpdateCount: 0,
       controller: null,
       suspendedForToolCall: false,
+      toolBatchTimer: null,
+      toolBatchStartedAt: null,
       bufferedUpdates: [],
       bufferedInterceptedTools: [],
       emittedToolCalls: new Set<string>(),
@@ -978,6 +1014,15 @@ export class AgyLanguageModel implements LanguageModelV3 {
 
   private processUpdate(turn: ActiveTurn, update: AcpSessionUpdatePayload): void {
     const kind = update.sessionUpdate ?? update.type;
+    // While coalescing a parallel tool-call batch, buffer text/reasoning chunks until resume
+    // so they never interleave after tool-call parts before finish.
+    if (
+      turn.toolBatchTimer !== null &&
+      (kind === "agent_message_chunk" || kind === "agent_thought_chunk")
+    ) {
+      turn.bufferedUpdates.push(update);
+      return;
+    }
     switch (kind) {
       case "agent_message_chunk": {
         const delta = extractChunkText(update);
@@ -1182,6 +1227,14 @@ export class AgyLanguageModel implements LanguageModelV3 {
     turn.openBlock = null;
   }
 
+  private clearToolBatchTimer(turn: ActiveTurn): void {
+    if (turn.toolBatchTimer !== null) {
+      clearTimeout(turn.toolBatchTimer);
+      turn.toolBatchTimer = null;
+    }
+    turn.toolBatchStartedAt = null;
+  }
+
   private emitInterceptedToolCall(turn: ActiveTurn, call: AcpToolCallEvent): void {
     if (turn.emittedToolCalls.has(call.toolCallId)) return;
     const controller = turn.controller;
@@ -1197,6 +1250,41 @@ export class AgyLanguageModel implements LanguageModelV3 {
       toolName: call.toolName,
       input: JSON.stringify(call.args ?? {}),
     });
+
+    if (this.toolBatchDelayMs <= 0) {
+      this.finishToolCallBatch(turn);
+      return;
+    }
+
+    // Coalesce sibling parallel tool calls emitted within a bounded debounce window into
+    // a single AI SDK stream finish so OpenCode executes them concurrently in one step.
+    const now = Date.now();
+    if (turn.toolBatchStartedAt === null) {
+      turn.toolBatchStartedAt = now;
+    }
+    const maxBatchWindowMs = Math.max(this.toolBatchDelayMs * 3, 60);
+    const remaining = Math.max(0, maxBatchWindowMs - (now - turn.toolBatchStartedAt));
+    const delay = Math.min(this.toolBatchDelayMs, remaining);
+    if (turn.toolBatchTimer !== null) {
+      clearTimeout(turn.toolBatchTimer);
+      turn.toolBatchTimer = null;
+    }
+    if (delay === 0) {
+      this.finishToolCallBatch(turn);
+      return;
+    }
+    turn.toolBatchTimer = setTimeout(() => {
+      turn.toolBatchTimer = null;
+      turn.toolBatchStartedAt = null;
+      this.finishToolCallBatch(turn);
+    }, delay);
+    turn.toolBatchTimer.unref?.();
+  }
+
+  private finishToolCallBatch(turn: ActiveTurn): void {
+    this.clearToolBatchTimer(turn);
+    const controller = turn.controller;
+    if (!controller || turn.cancelling || turn.suspendedForToolCall) return;
 
     const rawUsage = turn.latestUsage;
     const usage = toLanguageModelV3Usage(rawUsage);
@@ -1227,6 +1315,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
   }
 
   private finalizeTurn(turn: ActiveTurn): void {
+    this.clearToolBatchTimer(turn);
     const controller = turn.controller;
     turn.cleanupAbort?.();
     turn.cleanupAbort = null;
@@ -1318,6 +1407,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
    */
   private cancelTurn(turn: ActiveTurn, reason: string): Promise<void> {
     if (turn.cancelling) return turn.cancelPromise ?? Promise.resolve();
+    this.clearToolBatchTimer(turn);
     turn.cancelling = true;
     turn.suspendedForToolCall = false;
     turn.cleanupAbort?.();
