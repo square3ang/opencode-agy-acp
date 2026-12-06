@@ -26,8 +26,9 @@ const QUOTA_OR_RATE_LIMIT_RE =
   /quota|rate[\s_-]?limit|resource[_\s-]?exhausted|too many requests|\b429\b/i;
 const AUTH_REQUIRED_RE =
   /auth(?:entication)?\s*required|unauthenticated|not logged in|login required|unauthorized|\b401\b/i;
+// agy process crash mid-turn is retryable: the retry respawns agy and session/load resumes it.
 const TRANSIENT_RE =
-  /overloaded|unavailable|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|\b50[234]\b/i;
+  /overloaded|unavailable|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|exited unexpectedly|ACP connection closed|\b50[234]\b/i;
 const CANCELLED_RE = /\bcancell?ed\b|\babort(?:ed)?\b/i;
 
 function extractErrorMeta(error: unknown): {

@@ -704,6 +704,12 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       expect(limitErr.isRetryable).toBe(false);
     }
 
+    // agy process crash mid-turn is retryable so OpenCode re-runs and session/load resumes.
+    expect(
+      isRetryableAcpError(new Error("agy acp exited unexpectedly (code=1, signal=null)")),
+    ).toBe(true);
+    expect(isRetryableAcpError(new Error("ACP connection closed"))).toBe(true);
+
     // Auth required (-32000) maps to 401 non-retryable with GEMINI_HOME login hint.
     const authErr = mapAcpError(new AcpRpcError("Authentication required", -32000), {
       geminiHome: "/tmp/isolated-agy",
@@ -2045,6 +2051,23 @@ rl.on("line", (line) => {
     expect(text).toContain("Earlier user");
     expect(text).toContain("Earlier reply");
     expect(text).toEndWith("Latest user");
+  });
+
+  test("lastTurnOnly tool-result delta (crash-retry / resumed session) is not cut to 1000 chars", () => {
+    const big = "R".repeat(5000) + "_TAIL";
+    const content = formatPromptToAcpContent(
+      [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "t", toolName: "read", input: {} }] },
+        {
+          role: "tool",
+          content: [{ type: "tool-result", toolCallId: "t", toolName: "read", output: { type: "text", value: big } }],
+        },
+      ],
+      { lastTurnOnly: true },
+    );
+    const text = content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(text).toContain("_TAIL");
   });
 
   test("formatReplayHistoryForSystemPrompt preserves >40KB history and full tool outputs without 24KB cap", () => {

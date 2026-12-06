@@ -531,6 +531,10 @@ export function formatReplayHistoryForSystemPrompt(
   return `${openTag}${REPLAY_OMISSION_MARKER}${BLOCK_SEP}${kept.join(BLOCK_SEP)}${closeTag}`;
 }
 
+// Deltas sent to a warm/reloaded session (catch-up, crash-retry tool results) are new to agy;
+// keep them near-complete instead of the 300/1000-char legacy replay truncation.
+const LIVE_DELTA_LIMITS = { toolCallMaxChars: 8_000, toolResultMaxChars: 32_000 };
+
 export function formatPromptToAcpContent(
   prompt: LanguageModelV3Prompt,
   opts: {
@@ -559,7 +563,7 @@ export function formatPromptToAcpContent(
         const msg = prompt[i];
         if (!msg) continue;
         if (msg.role === "system") continue;
-        const formatted = formatReplayMessage(msg, true);
+        const formatted = formatReplayMessage(msg, true, LIVE_DELTA_LIMITS);
         if (formatted.text) blocks.push(formatted.text);
         if (formatted.images.length > 0) images.push(...formatted.images);
       }
@@ -574,7 +578,7 @@ export function formatPromptToAcpContent(
         if (msg.role === "tool") {
           if (sawUser) break;
           sawTool = true;
-          const formatted = formatReplayMessage(msg, true);
+          const formatted = formatReplayMessage(msg, true, LIVE_DELTA_LIMITS);
           if (formatted.text) trailingBlocks.unshift(formatted.text);
           continue;
         }
