@@ -153,13 +153,15 @@ describe("classifySync", () => {
     expect(nextTurnAfterReply.deltaStartIndex).toBe(1);
   });
 
-  test("returns catch-up for small multi-turn append within catchUpLimit", () => {
+  test("returns catch-up for multi-turn append within raised default catchUpLimit (24)", () => {
     const prev = makePrevState(base);
     const next: SyncMessage[] = [
       ...base,
-      { role: "user", content: "q2" },
-      { role: "assistant", content: "a2" },
-      { role: "user", content: "q3" },
+      ...Array.from({ length: 6 }, (_, i) => [
+        { role: "user" as const, content: `q${i + 2}` },
+        { role: "assistant" as const, content: `a${i + 2}` },
+      ]).flat(),
+      { role: "user", content: "q-final" },
     ];
     const res = classifySync(prev, next);
     expect(res.decision).toBe("catch-up");

@@ -54,6 +54,10 @@ export interface AgySessionResolution {
   catchUpFromIndex?: number;
   /** Initial session context prepended on fresh sessions. */
   initialContext?: string;
+  /** True when session instructions were already appended via ACP session _meta. */
+  skipSystemMessages?: boolean;
+  /** True when prior conversation history was already appended via ACP session _meta. */
+  skipHistory?: boolean;
   /** Incremental reminder prepended on continuing turns. */
   reminder?: string;
   /** Optional _meta passed to session/prompt. */
@@ -355,6 +359,9 @@ function extractUserParts(
 
 // Conservative cap below agy CLI <USER_REQUEST> tail-truncation threshold (~32KB-48KB).
 const DEFAULT_REPLAY_MAX_BYTES = 24_000;
+// Generous safety cap for replay history delivered via ACP _meta.antigravity.systemPrompt.append
+// (well inside agy's 512K context window while avoiding <USER_REQUEST> ~32KB-48KB truncation).
+const DEFAULT_SYSTEM_REPLAY_MAX_BYTES = 800_000;
 const REPLAY_OMISSION_MARKER = "[... earlier conversation omitted ...]";
 const REPLAY_CONTEXT_TRUNCATED_SUFFIX = "\n[... context truncated ...]";
 const BLOCK_SEP = "\n\n";
@@ -384,10 +391,33 @@ function truncateUtf8(s: string, maxBytes: number): string {
   return s.slice(0, lo);
 }
 
+function findReplayTailStart(prompt: LanguageModelV3Prompt): number {
+  let tailStart = prompt.length;
+  let sawTailUser = false;
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i];
+    if (!msg) continue;
+    if (msg.role === "assistant" || msg.role === "tool") break;
+    if (msg.role === "user") {
+      sawTailUser = true;
+      tailStart = i;
+    } else if (msg.role === "system" && sawTailUser) {
+      break;
+    }
+  }
+  if (!sawTailUser && prompt.length > 0) {
+    tailStart = prompt.length - 1;
+  }
+  return tailStart;
+}
+
 function formatReplayMessage(
   msg: LanguageModelV3Prompt[number],
   hasInitialContext: boolean,
+  limits: { toolCallMaxChars?: number; toolResultMaxChars?: number } = {},
 ): { text: string; images: AcpPromptContent[] } {
+  const toolCallMaxChars = limits.toolCallMaxChars ?? 300;
+  const toolResultMaxChars = limits.toolResultMaxChars ?? 1000;
   if (msg.role === "system") {
     // Avoid duplicating system instructions already injected via sanitized initialContext.
     return { text: !hasInitialContext ? msg.content.trim() : "", images: [] };
@@ -401,7 +431,7 @@ function formatReplayMessage(
       if (p.type === "text" && p.text) parts.push(p.text);
       else if (p.type === "tool-call") {
         const inputStr = typeof p.input === "string" ? p.input : JSON.stringify(p.input ?? {});
-        parts.push(`[Tool call: ${p.toolName}(${inputStr.slice(0, 300)})]`);
+        parts.push(`[Tool call: ${p.toolName}(${inputStr.slice(0, toolCallMaxChars)})]`);
       }
     }
     return { text: parts.length > 0 ? `[Assistant]\n${parts.join("\n")}` : "", images: [] };
@@ -415,7 +445,7 @@ function formatReplayMessage(
           typeof unwrapped.output === "string"
             ? unwrapped.output
             : JSON.stringify(unwrapped.output ?? "");
-        parts.push(`[Tool result: ${p.toolName}] ${raw.slice(0, 1000)}`);
+        parts.push(`[Tool result: ${p.toolName}] ${raw.slice(0, toolResultMaxChars)}`);
       }
     }
     return { text: parts.join("\n"), images: [] };
@@ -423,10 +453,68 @@ function formatReplayMessage(
   return { text: "", images: [] };
 }
 
+/**
+ * Formats prior conversation turns (before the latest user turn) for injection via
+ * ACP `session/new` `_meta.antigravity.systemPrompt.append`, preserving full context
+ * without hitting `<USER_REQUEST>` ~32KB-48KB truncation.
+ */
+export function formatReplayHistoryForSystemPrompt(
+  prompt: LanguageModelV3Prompt,
+  opts: {
+    maxBytes?: number;
+    toolCallMaxChars?: number;
+    toolResultMaxChars?: number;
+  } = {},
+): string | undefined {
+  const tailStart = findReplayTailStart(prompt);
+  if (tailStart <= 0) return undefined;
+
+  const entries: string[] = [];
+  const limits = {
+    toolCallMaxChars: opts.toolCallMaxChars ?? 8_000,
+    toolResultMaxChars: opts.toolResultMaxChars ?? 32_000,
+  };
+  for (let i = 0; i < tailStart; i++) {
+    const msg = prompt[i];
+    if (!msg || msg.role === "system") continue;
+    const formatted = formatReplayMessage(msg, true, limits);
+    if (formatted.text) entries.push(formatted.text);
+  }
+  if (entries.length === 0) return undefined;
+
+  const openTag = "<conversation-history>\n";
+  const closeTag = "\n</conversation-history>";
+  const wrapperBytes = utf8Bytes(openTag) + utf8Bytes(closeTag);
+  const maxBytes = opts.maxBytes ?? DEFAULT_SYSTEM_REPLAY_MAX_BYTES;
+  const fullBody = entries.join(BLOCK_SEP);
+  if (wrapperBytes + utf8Bytes(fullBody) <= maxBytes) {
+    return `${openTag}${fullBody}${closeTag}`;
+  }
+
+  let remaining = maxBytes - wrapperBytes - utf8Bytes(REPLAY_OMISSION_MARKER);
+  if (remaining <= 0) return undefined;
+
+  const kept: string[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const text = entries[i]!;
+    const cost = utf8Bytes(text) + BLOCK_SEP_BYTES;
+    if (cost <= remaining) {
+      kept.unshift(text);
+      remaining -= cost;
+    } else {
+      break;
+    }
+  }
+  if (kept.length === 0) return undefined;
+  return `${openTag}${REPLAY_OMISSION_MARKER}${BLOCK_SEP}${kept.join(BLOCK_SEP)}${closeTag}`;
+}
+
 export function formatPromptToAcpContent(
   prompt: LanguageModelV3Prompt,
   opts: {
     initialContext?: string;
+    skipSystemMessages?: boolean;
+    skipHistory?: boolean;
     reminder?: string;
     lastTurnOnly?: boolean;
     catchUpFromIndex?: number;
@@ -484,25 +572,10 @@ export function formatPromptToAcpContent(
   } else {
     const rawContext = opts.initialContext?.trim() ?? "";
     const hasInitialContext = Boolean(rawContext);
+    const suppressSystemMessages = hasInitialContext || opts.skipSystemMessages === true;
     const reminder = opts.reminder?.trim() ?? "";
     const maxBytes = opts.maxReplayBytes ?? DEFAULT_REPLAY_MAX_BYTES;
-
-    let tailStart = prompt.length;
-    let sawTailUser = false;
-    for (let i = prompt.length - 1; i >= 0; i--) {
-      const msg = prompt[i];
-      if (!msg) continue;
-      if (msg.role === "assistant" || msg.role === "tool") break;
-      if (msg.role === "user") {
-        sawTailUser = true;
-        tailStart = i;
-      } else if (msg.role === "system" && sawTailUser) {
-        break;
-      }
-    }
-    if (!sawTailUser && prompt.length > 0) {
-      tailStart = prompt.length - 1;
-    }
+    const tailStart = findReplayTailStart(prompt);
 
     const historyEntries: Array<{ text: string; images: AcpPromptContent[] }> = [];
     const tailBlocks: string[] = [];
@@ -511,12 +584,14 @@ export function formatPromptToAcpContent(
     for (let i = 0; i < prompt.length; i++) {
       const msg = prompt[i];
       if (!msg) continue;
-      const formatted = formatReplayMessage(msg, hasInitialContext);
       if (i < tailStart) {
+        if (opts.skipHistory) continue;
+        const formatted = formatReplayMessage(msg, suppressSystemMessages);
         if (formatted.text || formatted.images.length > 0) {
           historyEntries.push(formatted);
         }
       } else {
+        const formatted = formatReplayMessage(msg, suppressSystemMessages);
         if (formatted.text) tailBlocks.push(formatted.text);
         tailImages.push(...formatted.images);
       }
@@ -989,6 +1064,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
   ): ActiveTurn {
     const promptContent = formatPromptToAcpContent(options.prompt, {
       initialContext: resolved.initialContext,
+      skipSystemMessages: resolved.skipSystemMessages,
+      skipHistory: resolved.skipHistory,
       reminder: resolved.reminder,
       lastTurnOnly: resolved.continueSession,
       catchUpFromIndex: resolved.catchUpFromIndex,

@@ -11,6 +11,7 @@ export {
   extractToolResults,
   extractTrailingTurnTail,
   formatPromptToAcpContent,
+  formatReplayHistoryForSystemPrompt,
   toAcpUsage,
   toFinishReason,
   toLanguageModelV3Usage,

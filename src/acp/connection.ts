@@ -44,6 +44,15 @@ export interface AcpAgentCapabilities {
     fork?: Record<string, unknown> | boolean;
     additionalDirectories?: Record<string, unknown> | boolean;
   };
+  _meta?: {
+    antigravity?: {
+      systemPrompt?: {
+        append?: boolean;
+      };
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -74,12 +83,14 @@ export interface AcpSessionLoadParams {
   sessionId: string;
   cwd: string;
   mcpServers?: AcpMcpServerConfig[];
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpSessionForkParams {
   sessionId: string;
   cwd: string;
   mcpServers?: AcpMcpServerConfig[];
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpPromptContent {
@@ -309,6 +320,10 @@ export class AcpConnection {
     return Boolean(this.agentCapabilities?.sessionCapabilities?.fork);
   }
 
+  supportsSystemPromptAppend(): boolean {
+    return Boolean(this.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
+  }
+
   async sessionNew(params: AcpSessionNewParams): Promise<AcpSessionNewResult> {
     return this.request<AcpSessionNewResult>("session/new", {
       cwd: params.cwd,
@@ -323,6 +338,7 @@ export class AcpConnection {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(params._meta ? { _meta: params._meta } : {}),
     });
   }
 
@@ -331,6 +347,7 @@ export class AcpConnection {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(params._meta ? { _meta: params._meta } : {}),
     });
   }
 

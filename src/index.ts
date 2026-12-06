@@ -21,6 +21,7 @@ import {
 import {
   AgyLanguageModel,
   extractToolResults,
+  formatReplayHistoryForSystemPrompt,
   type AgySessionResolution,
 } from "./language-model/index.js";
 import {
@@ -969,7 +970,37 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             let catchUpFromIndex: number | undefined;
             let forkedForCompaction = false;
             let initialContext: string | undefined;
+            let skipSystemMessages = false;
+            let skipHistory = false;
             let reminder: string | undefined;
+
+            const sessionInstructions =
+              !isCompaction && state
+                ? buildInitialContext(
+                    Object.entries(state.instructions).map(([key, text]) => ({ key, text })),
+                  ) || undefined
+                : undefined;
+            const supportsSystemPromptAppend = !isCompaction && conn.supportsSystemPromptAppend();
+            // Deliver session instructions via ACP systemPrompt.append when supported so they
+            // never compete with or get truncated by the <USER_REQUEST> replay byte budget.
+            const systemPromptMeta =
+              sessionInstructions && supportsSystemPromptAppend
+                ? { antigravity: { systemPrompt: { append: sessionInstructions } } }
+                : undefined;
+            let replayHistoryInSystemPrompt = false;
+            const buildNewSessionMeta = (): Record<string, unknown> | undefined => {
+              if (!supportsSystemPromptAppend) return undefined;
+              // shortcut: replayed history lives in session/new systemPrompt.append; if the agy
+              // worker is later reaped and session/load runs, agy only keeps it if persisted server-side.
+              const replayHistory = formatReplayHistoryForSystemPrompt(callOptions.prompt);
+              if (replayHistory) replayHistoryInSystemPrompt = true;
+              const parts = [sessionInstructions, replayHistory].filter(
+                (p): p is string => Boolean(p),
+              );
+              return parts.length > 0
+                ? { antigravity: { systemPrompt: { append: parts.join("\n\n") } } }
+                : undefined;
+            };
 
             if (isCompaction) {
               if (prevSync) {
@@ -1049,6 +1080,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                     sessionId: agySessionId,
                     cwd,
                     mcpServers: [],
+                    _meta: systemPromptMeta,
                   });
                   loadedAgySessions.add(agySessionId);
                   continueSession = true;
@@ -1056,6 +1088,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                   const created = await conn.sessionNew({
                     cwd,
                     mcpServers: [],
+                    _meta: buildNewSessionMeta(),
                   });
                   agySessionId = created.sessionId;
                   loadedAgySessions.add(agySessionId);
@@ -1100,6 +1133,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                       sessionId: forkParent.agySessionId,
                       cwd,
                       mcpServers: [],
+                      _meta: systemPromptMeta,
                     });
                     forkedSessionId = forked.sessionId;
                   } catch {
@@ -1124,20 +1158,26 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 const created = await conn.sessionNew({
                   cwd,
                   mcpServers: [],
+                  _meta: buildNewSessionMeta(),
                 });
                 agySessionId = created.sessionId;
                 loadedAgySessions.add(agySessionId);
               }
             }
 
-            if (!isCompaction && !continueSession && state) {
-              const entries: InstructionEntry[] = Object.entries(state.instructions).map(
-                ([key, text]) => ({ key, text }),
-              );
-              const built = buildInitialContext(entries);
-              if (built) initialContext = built;
-              state.pendingReminder = undefined;
-              hookServer.clearReminders(agySessionId);
+            if (!isCompaction && !continueSession) {
+              if (replayHistoryInSystemPrompt) {
+                skipHistory = true;
+              }
+              if (state) {
+                if (systemPromptMeta) {
+                  skipSystemMessages = true;
+                } else if (sessionInstructions) {
+                  initialContext = sessionInstructions;
+                }
+                state.pendingReminder = undefined;
+                hookServer.clearReminders(agySessionId);
+              }
             }
 
             if (!forkedForCompaction && prevSync && prevSync.agySessionId !== agySessionId) {
@@ -1216,6 +1256,8 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               continueSession,
               catchUpFromIndex,
               initialContext,
+              skipSystemMessages,
+              skipHistory,
               reminder,
               onTurnEnd: () => processManager.markActive(cwd, agent, false, conn),
             };

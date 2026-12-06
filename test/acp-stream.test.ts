@@ -24,6 +24,7 @@ import {
   AcpRpcError,
   AgyLanguageModel,
   formatPromptToAcpContent,
+  formatReplayHistoryForSystemPrompt,
   isRetryableAcpError,
   mapAcpError,
   type AcpRecordedEvent,
@@ -1964,5 +1965,227 @@ rl.on("line", (line) => {
     expect(text).toContain("MISSED_USER_MSG");
     expect(text).toContain("MISSED_ASSISTANT_REPLY");
     expect(text).toContain("CURRENT_USER_MSG");
+  });
+
+  test("formatPromptToAcpContent with skipSystemMessages omits system messages so replay budget stays for history", () => {
+    const content = formatPromptToAcpContent(
+      [
+        { role: "system", content: "HUGE_SYSTEM_ALREADY_APPENDED " + "x".repeat(2000) },
+        { role: "user", content: [{ type: "text", text: "Earlier user" }] },
+        { role: "assistant", content: [{ type: "text", text: "Earlier reply" }] },
+        { role: "user", content: [{ type: "text", text: "Latest user" }] },
+      ],
+      { lastTurnOnly: false, skipSystemMessages: true, maxReplayBytes: 300 },
+    );
+    const text = content[0]?.text ?? "";
+    expect(text).not.toContain("HUGE_SYSTEM_ALREADY_APPENDED");
+    expect(text).not.toContain("[... context truncated ...]");
+    expect(text).toContain("Earlier user");
+    expect(text).toContain("Earlier reply");
+    expect(text).toEndWith("Latest user");
+  });
+
+  test("formatReplayHistoryForSystemPrompt preserves >40KB history and full tool outputs without 24KB cap", () => {
+    expect(
+      formatReplayHistoryForSystemPrompt([
+        { role: "system", content: "sys" },
+        { role: "user", content: [{ type: "text", text: "First turn only" }] },
+      ]),
+    ).toBeUndefined();
+
+    const bigArgs = { payload: "A".repeat(2500) + "_ARGS_END" };
+    const bigToolOutput = "B".repeat(5000) + "_RESULT_END";
+    const bigReply = "C".repeat(40_000) + "_REPLY_END";
+    const history = formatReplayHistoryForSystemPrompt([
+      { role: "system", content: "MUST_SKIP_SYS" },
+      { role: "user", content: [{ type: "text", text: "OLD_USER_TURN" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc1", toolName: "read", input: bigArgs }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc1",
+            toolName: "read",
+            output: { type: "text", value: bigToolOutput },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: bigReply }] },
+      { role: "user", content: [{ type: "text", text: "LATEST_USER_ONLY" }] },
+    ]);
+
+    expect(history).toBeDefined();
+    expect(history).toStartWith("<conversation-history>\n");
+    expect(history).toEndWith("\n</conversation-history>");
+    expect(history).not.toContain("MUST_SKIP_SYS");
+    expect(history).not.toContain("LATEST_USER_ONLY");
+    expect(history).toContain("OLD_USER_TURN");
+    expect(history).toContain("_ARGS_END");
+    expect(history).toContain("_RESULT_END");
+    expect(history).toContain("_REPLY_END");
+    expect(Buffer.byteLength(history!, "utf8")).toBeGreaterThan(45_000);
+
+    // When explicit maxBytes is exceeded, drop oldest history entries first.
+    const capped = formatReplayHistoryForSystemPrompt(
+      [
+        { role: "user", content: [{ type: "text", text: "DROP_OLDEST " + "x".repeat(200) }] },
+        { role: "assistant", content: [{ type: "text", text: "KEEP_RECENT" }] },
+        { role: "user", content: [{ type: "text", text: "LATEST" }] },
+      ],
+      { maxBytes: 180 },
+    );
+    expect(capped).toContain("[... earlier conversation omitted ...]");
+    expect(capped).not.toContain("DROP_OLDEST");
+    expect(capped).toContain("KEEP_RECENT");
+  });
+
+  test("session instructions and >40KB replay history use _meta.antigravity.systemPrompt.append without truncation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-sysprompt-append-test-"));
+    const geminiHome = join(dir, "gemini-home");
+    const fakeAgy = join(dir, "fake-agy.mjs");
+    const logPath = join(dir, "rpc-log.jsonl");
+
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+let seq = 0;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ method: req.method, params: req.params }) + "\\n");
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        },
+      },
+    }) + "\\n");
+  } else if (req.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "agy-" + (++seq) } }) + "\\n");
+  } else if (req.method === "session/set_config_option") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
+  } else if (req.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: req.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } } },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const hooks: Record<string, (input: any) => Promise<void> | void> = {};
+    let getLanguageModel: ((id: string) => LanguageModelV3) | undefined;
+    const fakeCtx = {
+      options: { geminiHome, agyBinary: fakeAgy, idleTimeoutMs: 60_000 },
+      location: { directory: dir },
+      permission: { assert: async () => {} },
+      provider: { transform: async () => ({ dispose: async () => {} }) },
+      integration: { transform: async () => ({ dispose: async () => {} }) },
+      session: {
+        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+          hooks[name] = fn;
+          return { dispose: async () => {} };
+        },
+      },
+      aisdk: {
+        hook: async (name: string, fn: (input: any) => void) => {
+          if (name === "sdk") {
+            const box: { sdk?: { languageModel: (id: string) => LanguageModelV3 } } = {};
+            fn(box);
+            getLanguageModel = box.sdk?.languageModel;
+          }
+          return { dispose: async () => {} };
+        },
+      },
+    };
+
+    const dispose = await agyAcpPlugin.setup(fakeCtx as never);
+    try {
+      const lm = getLanguageModel!("gemini-4-neon");
+      const hugeCodemode = "CODEMODE_CATALOG " + "c".repeat(26_000);
+      const skillBlock = "<available_skills><skill><id>my-skill-tail</id></skill></available_skills>";
+      const largeEarlierReply = "EARLIER_BIG_REPLY " + "r".repeat(40_000) + " EARLIER_TAIL";
+      const largeToolOut = "TOOL_OUT " + "t".repeat(4_000) + " TOOL_TAIL";
+      const ctxInput = {
+        sessionID: "oc-sysprompt",
+        agent: "build",
+        model: { providerID: PROVIDER_ID, modelID: "gemini-4-neon", variant: "default" },
+        system: [
+          { text: "Build agent prompt" },
+          {
+            metadata: {
+              experimental: {
+                instructions: [
+                  { key: "core/codemode", text: hugeCodemode },
+                  { key: "core/skill-guidance", text: skillBlock },
+                ],
+              },
+            },
+          },
+        ],
+        tools: {},
+        options: {} as Record<string, any>,
+      };
+      await hooks.context!(ctxInput);
+      await lm.doGenerate({
+        prompt: [
+          { role: "system", content: "RAW_SYSTEM_MUST_NOT_LEAK" },
+          { role: "user", content: [{ type: "text", text: "Earlier user" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "t1",
+                toolName: "read",
+                output: { type: "text", value: largeToolOut },
+              },
+            ],
+          },
+          { role: "assistant", content: [{ type: "text", text: largeEarlierReply }] },
+          { role: "user", content: [{ type: "text", text: "Latest question" }] },
+        ],
+        providerOptions: { [PROVIDER_ID]: ctxInput.options },
+      });
+
+      const rpcs = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; params?: any });
+      const newReq = rpcs.find((r) => r.method === "session/new");
+      const appended: string = newReq?.params?._meta?.antigravity?.systemPrompt?.append ?? "";
+      expect(appended).toContain("<session-instructions>");
+      expect(appended).toContain(skillBlock);
+      expect(appended).toContain("<conversation-history>");
+      expect(appended).toContain("Earlier user");
+      expect(appended).toContain("TOOL_TAIL");
+      expect(appended).toContain("EARLIER_TAIL");
+      expect(appended).not.toContain("[... context truncated ...]");
+      expect(appended).not.toContain("[... earlier conversation omitted ...]");
+      expect(Buffer.byteLength(appended, "utf8")).toBeGreaterThan(70_000);
+
+      const promptReq = rpcs.find((r) => r.method === "session/prompt");
+      const promptText: string = promptReq?.params?.prompt?.[0]?.text ?? "";
+      expect(promptText).toBe("Latest question");
+    } finally {
+      await dispose?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

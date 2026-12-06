@@ -136,7 +136,7 @@ export function classifySync(
     return { decision: "continue", deltaStartIndex: prevLen, fingerprint, messageHashes };
   }
 
-  const catchUpLimit = options.catchUpLimit ?? 6;
+  const catchUpLimit = options.catchUpLimit ?? 24;
   if (tail.length <= catchUpLimit) {
     return { decision: "catch-up", deltaStartIndex: prevLen, fingerprint, messageHashes };
   }
