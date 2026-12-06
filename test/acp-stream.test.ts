@@ -902,14 +902,25 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     expect(t1ResumeFinish?.type).toBe("finish");
     if (t1ResumeFinish?.type === "finish") {
       expect(t1ResumeFinish.finishReason.unified).toBe("stop");
-      expect(t1ResumeFinish.usage.inputTokens.total).toBe(10827);
-      expect(t1ResumeFinish.usage.inputTokens.cacheRead).toBeUndefined();
+      // Context occupancy stays at latestUsed (10827), while preserving real cache ratio and output tokens.
+      expect(t1ResumeFinish.usage.inputTokens).toEqual({
+        total: 10827,
+        noCache: 89,
+        cacheRead: 10738,
+        cacheWrite: 0,
+      });
+      expect(t1ResumeFinish.usage.outputTokens).toEqual({
+        total: 16626,
+        text: 7579,
+        reasoning: 9047,
+      });
     }
 
-    // Turn 2 (single-step continuing session): disjoint agy acp promptResult.usage preserves non-cached + cacheRead.
+    // Turn 2 (single-step continuing session with 2 usage_updates): still uses exact promptResult.usage.
     const t2Single = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Reply OK2" }] }],
     });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 10200, size: 1048576 } });
     emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 10286, size: 1048576 } });
     emitUpdate({
       sessionId: "sess-usage",
@@ -943,7 +954,8 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
       });
     }
 
-    // Turn 3 (continuing session): tool call arrives before any new usage_update -> retains 10273 instead of 0.
+    // Turn 3 (continuing session): tool call before new usage_update retains 10273 as cached prefix;
+    // subsequent tool step with higher usage_update splits cacheRead=10273, noCache=delta.
     const t3 = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Next" }] }],
     });
@@ -961,7 +973,86 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     expect(t3Finish?.type).toBe("finish");
     if (t3Finish?.type === "finish") {
       expect(t3Finish.finishReason.unified).toBe("tool-calls");
-      expect(t3Finish.usage.inputTokens.total).toBe(10273);
+      expect(t3Finish.usage.inputTokens).toEqual({
+        total: 10273,
+        noCache: 0,
+        cacheRead: 10273,
+        cacheWrite: undefined,
+      });
+    }
+
+    const t3Step2 = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Next" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-usage-2",
+              toolName: "read",
+              output: { type: "text", value: "readme" },
+            },
+          ],
+        },
+      ],
+    });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 12500, size: 1048576 } });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-usage-3",
+        name: "mcp_opencode-tools_read",
+        rawInput: { path: "LICENSE" },
+      },
+    });
+    const t3Step2Parts = await collectStream(t3Step2.stream);
+    const t3Step2Finish = t3Step2Parts.find((p) => p.type === "finish");
+    expect(t3Step2Finish?.type).toBe("finish");
+    if (t3Step2Finish?.type === "finish") {
+      expect(t3Step2Finish.finishReason.unified).toBe("tool-calls");
+      expect(t3Step2Finish.usage.inputTokens).toEqual({
+        total: 12500,
+        noCache: 2227,
+        cacheRead: 10273,
+        cacheWrite: undefined,
+      });
+    }
+
+    // If context shrinks sharply (e.g. agy compaction), do not pretend the old prefix stayed cached.
+    const t3Compacted = await model.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Next" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "tc-usage-3",
+              toolName: "read",
+              output: { type: "text", value: "license" },
+            },
+          ],
+        },
+      ],
+    });
+    emitUpdate({ sessionId: "sess-usage", update: { sessionUpdate: "usage_update", used: 4000, size: 1048576 } });
+    emitUpdate({
+      sessionId: "sess-usage",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+    });
+    finishPrompt({ stopReason: "end_turn" });
+    const t3CompactedParts = await collectStream(t3Compacted.stream);
+    const t3CompactedFinish = t3CompactedParts.find((p) => p.type === "finish");
+    expect(t3CompactedFinish?.type).toBe("finish");
+    if (t3CompactedFinish?.type === "finish") {
+      expect(t3CompactedFinish.usage.inputTokens).toEqual({
+        total: 4000,
+        noCache: 4000,
+        cacheRead: undefined,
+        cacheWrite: undefined,
+      });
     }
 
     await model.cancelSession("sess-usage", "done");

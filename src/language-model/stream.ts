@@ -134,13 +134,16 @@ export function toLanguageModelV3Usage(raw?: AcpRawUsage): LanguageModelV3Usage 
   const cacheRead = raw.cachedReadTokens;
   const cacheWrite = raw.cachedWriteTokens;
   const cacheSum = (cacheRead ?? 0) + (cacheWrite ?? 0);
-  const outputTotal = raw.outputTokens;
+  const rawOutput = raw.outputTokens;
+  const reasoning = raw.thoughtTokens;
   // agy acp reports disjoint non-cached inputTokens + cachedReadTokens + outputTokens = totalTokens.
   const inputIsNonCached =
     raw.inputTokens !== undefined &&
     cacheSum > 0 &&
-    raw.totalTokens !== undefined &&
-    raw.inputTokens + cacheSum + (outputTotal ?? 0) === raw.totalTokens;
+    ((raw.totalTokens !== undefined &&
+      (raw.inputTokens + cacheSum + (rawOutput ?? 0) === raw.totalTokens ||
+        raw.inputTokens + cacheSum + (rawOutput ?? 0) + (reasoning ?? 0) === raw.totalTokens)) ||
+      raw.inputTokens < cacheSum);
   const inputTotal =
     raw.inputTokens !== undefined
       ? inputIsNonCached
@@ -154,9 +157,26 @@ export function toLanguageModelV3Usage(raw?: AcpRawUsage): LanguageModelV3Usage 
         : Math.max(0, raw.inputTokens - cacheSum)
       : undefined;
 
-  const reasoning = raw.thoughtTokens;
+  const outputExcludesThoughts =
+    rawOutput !== undefined &&
+    reasoning !== undefined &&
+    reasoning > 0 &&
+    (rawOutput < reasoning ||
+      (inputTotal !== undefined &&
+        raw.totalTokens !== undefined &&
+        inputTotal + rawOutput + reasoning === raw.totalTokens));
+  const outputTotal =
+    rawOutput !== undefined
+      ? outputExcludesThoughts
+        ? rawOutput + (reasoning ?? 0)
+        : rawOutput
+      : reasoning;
   const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined;
+    rawOutput !== undefined
+      ? outputExcludesThoughts
+        ? rawOutput
+        : Math.max(0, rawOutput - (reasoning ?? 0))
+      : undefined;
 
   return {
     inputTokens: {
@@ -608,15 +628,56 @@ function extractChunkText(update: AcpSessionUpdatePayload): string {
   return "";
 }
 
-function extractUsageFromUpdate(update: AcpSessionUpdatePayload): AcpRawUsage | undefined {
+function extractUsedFromUpdate(update: AcpSessionUpdatePayload): number | undefined {
   if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
-    return {
-      inputTokens: update.used,
-      outputTokens: 0,
-      totalTokens: update.used,
-    };
+    return Math.round(update.used);
   }
   return undefined;
+}
+
+// shortcut: ACP usage_update only sends total `used` tokens; estimate warm-step cacheRead from
+// prior step context prefix until agy acp includes per-step cachedReadTokens in usage_update.
+function buildUpdateUsage(used: number, cachedPrefixTokens: number): AcpRawUsage {
+  const canReusePrefix = cachedPrefixTokens > 0 && used >= cachedPrefixTokens * 0.8;
+  const cacheRead = canReusePrefix ? Math.min(cachedPrefixTokens, used) : 0;
+  const noCache = Math.max(0, used - cacheRead);
+  return {
+    inputTokens: noCache,
+    ...(cacheRead > 0 ? { cachedReadTokens: cacheRead } : {}),
+    outputTokens: 0,
+    totalTokens: used,
+  };
+}
+
+function scaleMultiStepUsage(latestUsed: number, promptUsage: AcpRawUsage): AcpRawUsage {
+  const normalized = toLanguageModelV3Usage(promptUsage);
+  const promptInputTotal = normalized.inputTokens.total ?? 0;
+  const promptCacheRead = normalized.inputTokens.cacheRead ?? 0;
+  const promptCacheWrite = normalized.inputTokens.cacheWrite ?? 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  if (promptInputTotal > 0 && (promptCacheRead > 0 || promptCacheWrite > 0)) {
+    cacheRead = Math.min(latestUsed, Math.round((latestUsed * promptCacheRead) / promptInputTotal));
+    cacheWrite = Math.min(
+      latestUsed - cacheRead,
+      Math.round((latestUsed * promptCacheWrite) / promptInputTotal),
+    );
+  }
+  const noCache = Math.max(0, latestUsed - cacheRead - cacheWrite);
+  const outputTotal = normalized.outputTokens.total;
+  const reasoning = normalized.outputTokens.reasoning;
+  return {
+    inputTokens: noCache,
+    ...(cacheRead > 0 ? { cachedReadTokens: cacheRead } : {}),
+    ...(cacheWrite > 0
+      ? { cachedWriteTokens: cacheWrite }
+      : promptUsage.cachedWriteTokens !== undefined
+        ? { cachedWriteTokens: 0 }
+        : {}),
+    outputTokens: outputTotal,
+    thoughtTokens: reasoning,
+    totalTokens: noCache + cacheRead + cacheWrite + (outputTotal ?? 0),
+  };
 }
 
 function hasPositiveUsage(raw?: AcpRawUsage): boolean {
@@ -633,6 +694,8 @@ interface ActiveTurn {
   promptResult?: AcpSessionPromptResult;
   promptError?: unknown;
   latestUsage?: AcpRawUsage;
+  latestUsed?: number;
+  cachedPrefixTokens: number;
   usageUpdateCount: number;
   controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> | null;
   suspendedForToolCall: boolean;
@@ -931,13 +994,28 @@ export class AgyLanguageModel implements LanguageModelV3 {
       catchUpFromIndex: resolved.catchUpFromIndex,
     });
 
+    const prevUsage = resolved.continueSession ? this.lastSessionUsage.get(sessionId) : undefined;
+    const cachedPrefixTokens = prevUsage
+      ? (toLanguageModelV3Usage(prevUsage).inputTokens.total ?? 0)
+      : 0;
+
     const turn: ActiveTurn = {
       sessionId,
       transport,
       unsubscribe: () => {},
       promptPromise: Promise.resolve({}),
       promptSettled: false,
-      latestUsage: resolved.continueSession ? this.lastSessionUsage.get(sessionId) : undefined,
+      latestUsage:
+        cachedPrefixTokens > 0
+          ? {
+              inputTokens: 0,
+              cachedReadTokens: cachedPrefixTokens,
+              outputTokens: 0,
+              totalTokens: cachedPrefixTokens,
+            }
+          : undefined,
+      latestUsed: undefined,
+      cachedPrefixTokens,
       usageUpdateCount: 0,
       controller: null,
       suspendedForToolCall: false,
@@ -1098,8 +1176,10 @@ export class AgyLanguageModel implements LanguageModelV3 {
   }
 
   private captureUsageUpdate(turn: ActiveTurn, update: AcpSessionUpdatePayload): void {
-    const captured = extractUsageFromUpdate(update);
-    if (!captured) return;
+    const used = extractUsedFromUpdate(update);
+    if (!used) return;
+    turn.latestUsed = used;
+    const captured = buildUpdateUsage(used, turn.cachedPrefixTokens);
     turn.latestUsage = captured;
     turn.usageUpdateCount += 1;
     this.setLastSessionUsage(turn.sessionId, captured);
@@ -1287,6 +1367,9 @@ export class AgyLanguageModel implements LanguageModelV3 {
     if (!controller || turn.cancelling || turn.suspendedForToolCall) return;
 
     const rawUsage = turn.latestUsage;
+    if (turn.latestUsed !== undefined && turn.latestUsed > 0) {
+      turn.cachedPrefixTokens = turn.latestUsed;
+    }
     const usage = toLanguageModelV3Usage(rawUsage);
     const finishReason: LanguageModelV3FinishReason = {
       unified: "tool-calls",
@@ -1347,14 +1430,22 @@ export class AgyLanguageModel implements LanguageModelV3 {
     }
 
     // promptResult.usage sums across all internal model calls in a multi-tool turn;
-    // prefer the last usage_update so OpenCode measures context occupancy, not cumulative spend.
-    const isMultiStep = turn.usageUpdateCount > 1 || turn.emittedToolCalls.size > 0;
-    const rawUsage =
-      isMultiStep && turn.latestUsage
-        ? turn.latestUsage
-        : hasPositiveUsage(turn.promptResult?.usage)
-          ? turn.promptResult!.usage
-          : (turn.latestUsage ?? turn.promptResult?.usage);
+    // scale its input cache split to latestUsed so OpenCode measures context occupancy
+    // without losing cacheRead or output/reasoning counts.
+    const promptUsage = hasPositiveUsage(turn.promptResult?.usage)
+      ? turn.promptResult!.usage
+      : undefined;
+    const latestUsed = turn.latestUsed;
+    const promptInputTotal = promptUsage
+      ? (toLanguageModelV3Usage(promptUsage).inputTokens.total ?? 0)
+      : 0;
+    const isCumulativePromptUsage =
+      Boolean(promptUsage && latestUsed && latestUsed > 0) &&
+      (turn.emittedToolCalls.size > 0 ||
+        promptInputTotal > Math.max(latestUsed! * 1.25, latestUsed! + 4096));
+    const rawUsage = isCumulativePromptUsage
+      ? scaleMultiStepUsage(latestUsed!, promptUsage!)
+      : (promptUsage ?? turn.latestUsage ?? turn.promptResult?.usage);
     if (rawUsage && hasPositiveUsage(rawUsage)) {
       this.setLastSessionUsage(turn.sessionId, rawUsage);
     }
