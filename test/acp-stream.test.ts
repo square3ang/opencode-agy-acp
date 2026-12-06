@@ -1152,6 +1152,68 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     const resumeParts = await collectStream(t1Resume.stream);
     expect(resumeParts.some((p) => p.type === "text-delta" && p.delta === "Disabled.")).toBe(true);
   });
+
+  test("mid-turn (steer) user images ride on the resumed MCP tool result instead of being dropped", async () => {
+    const pending = createPendingToolStore();
+    let emitUpdate: (p: AcpSessionUpdateParams) => void = () => {};
+    const seenTrailing: string[][] = [];
+    const transport: AcpStreamTransport = {
+      sessionPrompt: async () => await new Promise<AcpSessionPromptResult>(() => {}),
+      sessionCancel: async () => {},
+      onSessionUpdate: (fn) => {
+        emitUpdate = fn;
+        return () => {};
+      },
+    };
+    const model = new AgyLanguageModel({
+      modelId: "gemini-4-neon",
+      pending,
+      resolveSession: async () => ({ transport, sessionId: "sess-steer-img", continueSession: false }),
+      onResumeToolTurn: (_opts, _sid, trailing) => {
+        if (trailing && trailing.length > 0) seenTrailing.push(trailing);
+      },
+    });
+
+    const t1 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Fix UI" }] }],
+    });
+    emitUpdate({
+      sessionId: "sess-steer-img",
+      update: { sessionUpdate: "tool_call", toolCallId: "tc-img", name: "mcp_opencode-tools_read", rawInput: {} },
+    });
+    const wait = pending.waitForResult({ toolCallId: "tc-img" });
+    await collectStream(t1.stream);
+
+    const resumePrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Fix UI" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc-img", toolName: "read", input: {} }],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-img", toolName: "read", output: { type: "text", value: "ok" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Look at this" },
+          { type: "file", mediaType: "image/png", data: "data:image/png;base64,QUJD" },
+        ],
+      },
+    ];
+    void model.doStream({ prompt: resumePrompt });
+
+    expect((await wait).output).toEqual([
+      { type: "text", text: "ok" },
+      { type: "image", data: "QUJD", mimeType: "image/png" },
+    ]);
+    expect(seenTrailing).toEqual([
+      ["<user-update>\nLook at this\n[1 image(s) attached to the latest tool result]\n</user-update>"],
+    ]);
+  });
 });
 
 describe("formatPromptToAcpContent replay budget", () => {

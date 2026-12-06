@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type {
@@ -103,6 +104,8 @@ export interface TrailingTurnTail {
   toolResults: ExtractedToolResult[];
   /** Mid-turn system/user notices appended after the trailing tool result(s). */
   trailingMessages: string[];
+  /** Images from mid-turn user messages (hook reminders are text-only). */
+  trailingImages: AcpPromptContent[];
 }
 
 export function emptyUsage(): LanguageModelV3Usage {
@@ -250,6 +253,7 @@ function unwrapToolResultOutput(output: LanguageModelV3ToolResultOutput): {
 export function extractTrailingTurnTail(prompt: LanguageModelV3Prompt): TrailingTurnTail {
   const toolResults: ExtractedToolResult[] = [];
   const trailingMessages: string[] = [];
+  const trailingImages: AcpPromptContent[] = [];
   let sawTool = false;
 
   for (let i = prompt.length - 1; i >= 0; i--) {
@@ -281,14 +285,32 @@ export function extractTrailingTurnTail(prompt: LanguageModelV3Prompt): Trailing
         if (text) trailingMessages.unshift(`<system-notice>\n${text}\n</system-notice>`);
       } else if (msg.role === "user") {
         const extracted = extractUserParts(msg.content);
-        if (extracted.text.trim()) {
-          trailingMessages.unshift(`<user-update>\n${extracted.text.trim()}\n</user-update>`);
+        const imageNote =
+          extracted.images.length > 0
+            ? `[${extracted.images.length} image(s) attached to the latest tool result]`
+            : "";
+        const text = [extracted.text.trim(), imageNote].filter(Boolean).join("\n");
+        if (text) {
+          trailingMessages.unshift(`<user-update>\n${text}\n</user-update>`);
         }
+        trailingImages.unshift(...extracted.images);
       }
     }
   }
 
-  return sawTool ? { toolResults, trailingMessages } : { toolResults: [], trailingMessages: [] };
+  return sawTool
+    ? { toolResults, trailingMessages, trailingImages }
+    : { toolResults: [], trailingMessages: [], trailingImages: [] };
+}
+
+function appendImages(output: unknown, images: readonly AcpPromptContent[]): unknown {
+  if (Array.isArray(output)) return [...output, ...images];
+  if (output && typeof output === "object" && Array.isArray((output as { content?: unknown }).content)) {
+    const rec = output as { content: unknown[] };
+    return { ...rec, content: [...rec.content, ...images] };
+  }
+  const text = typeof output === "string" ? output : JSON.stringify(output ?? null);
+  return [{ type: "text", text }, ...images];
 }
 
 export function extractToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
@@ -878,8 +900,32 @@ export class AgyLanguageModel implements LanguageModelV3 {
     return unseen;
   }
 
+  private resolveToolResults(
+    turn: ActiveTurn,
+    toolResults: readonly ExtractedToolResult[],
+    trailingImages: readonly AcpPromptContent[],
+  ): void {
+    // Hook reminders are text-only, so mid-turn (steer) images ride on the MCP tool result.
+    const unseenImages = trailingImages.filter((img) => {
+      const key = `img:${createHash("sha1").update(JSON.stringify(img)).digest("hex")}`;
+      if (turn.injectedTrailingMessages.has(key)) return false;
+      turn.injectedTrailingMessages.add(key);
+      return true;
+    });
+    toolResults.forEach((tr, i) => {
+      const isLast = i === toolResults.length - 1;
+      this.opts.pending?.resolve({
+        toolCallId: tr.toolCallId,
+        output: isLast && unseenImages.length > 0 ? appendImages(tr.output, unseenImages) : tr.output,
+        isError: tr.isError,
+      });
+    });
+  }
+
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
-    const { toolResults, trailingMessages } = extractTrailingTurnTail(options.prompt);
+    const { toolResults, trailingMessages, trailingImages } = extractTrailingTurnTail(
+      options.prompt,
+    );
     const matchedTurn =
       toolResults.length > 0 ? this.findSuspendedTurnForToolResults(toolResults) : undefined;
 
@@ -889,13 +935,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
       turn.suspendedForToolCall = false;
       const unseenTrailing = this.collectUnseenTrailingMessages(turn, trailingMessages);
       this.opts.onResumeToolTurn?.(options, turn.sessionId, unseenTrailing);
-      for (const tr of toolResults) {
-        this.opts.pending?.resolve({
-          toolCallId: tr.toolCallId,
-          output: tr.output,
-          isError: tr.isError,
-        });
-      }
+      this.resolveToolResults(turn, toolResults, trailingImages);
     } else {
       const resolved = await this.opts.resolveSession(options);
       const { transport, sessionId } = resolved;
@@ -910,13 +950,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
         turn.suspendedForToolCall = false;
         const unseenTrailing = this.collectUnseenTrailingMessages(turn, trailingMessages);
         this.opts.onResumeToolTurn?.(options, turn.sessionId, unseenTrailing);
-        for (const tr of toolResults) {
-          this.opts.pending?.resolve({
-            toolCallId: tr.toolCallId,
-            output: tr.output,
-            isError: tr.isError,
-          });
-        }
+        this.resolveToolResults(turn, toolResults, trailingImages);
       } else {
         if (options.abortSignal?.aborted) {
           resolved.onTurnEnd?.();
