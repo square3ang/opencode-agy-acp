@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   createServer,
@@ -160,13 +160,22 @@ export function parseStepIdxFromProgressToken(
   return Number.isNaN(parsed) ? undefined : parsed;
 }
 
+export function computeToolSetKey(tools: readonly { name: string }[]): string {
+  const names = [...new Set(tools.map((t) => t.name.trim()).filter(Boolean))].sort();
+  if (names.length === 0) return "";
+  return createHash("sha256").update(names.join("\0")).digest("hex").slice(0, 16);
+}
+
+const MAX_TOOL_POOLS = 64;
+
 export class McpToolServer {
   private readonly pending: PendingStoreWithFallback;
   private readonly serverName: string;
   private readonly version: string;
   private readonly token: string;
   private readonly debug: boolean;
-  private tools: McpToolDefinition[] = [];
+  private readonly toolsByPool = new Map<string, McpToolDefinition[]>();
+  private fallbackTools: McpToolDefinition[] = [];
   private server: Server | null = null;
   private port: number | null = null;
 
@@ -178,16 +187,36 @@ export class McpToolServer {
     this.debug = options.debug ?? false;
   }
 
-  setTools(_sessionId: string, tools: McpToolDefinition[]): void {
-    this.tools = tools;
+  setTools(poolKey: string, tools: McpToolDefinition[]): void {
+    const key = poolKey.trim();
+    if (key) {
+      this.toolsByPool.delete(key);
+      this.toolsByPool.set(key, tools);
+      if (this.toolsByPool.size > MAX_TOOL_POOLS) {
+        const oldest = this.toolsByPool.keys().next().value;
+        if (oldest !== undefined) this.toolsByPool.delete(oldest);
+      }
+    }
+    this.fallbackTools = tools;
   }
 
-  getTools(_sessionId?: string): McpToolDefinition[] {
-    return this.tools;
+  getTools(poolKey?: string): McpToolDefinition[] {
+    const key = poolKey?.trim();
+    if (key) {
+      const scoped = this.toolsByPool.get(key);
+      if (scoped !== undefined) return scoped;
+    }
+    return this.fallbackTools;
   }
 
-  clearTools(_sessionId?: string): void {
-    this.tools = [];
+  clearTools(poolKey?: string): void {
+    const key = poolKey?.trim();
+    if (key) {
+      this.toolsByPool.delete(key);
+      return;
+    }
+    this.toolsByPool.clear();
+    this.fallbackTools = [];
   }
 
   async start(): Promise<void> {
@@ -241,25 +270,27 @@ export class McpToolServer {
     await closePromise;
   }
 
-  getUrl(): string {
+  getUrl(poolKey?: string): string {
     if (this.port === null) {
       throw new Error("McpToolServer is not started");
     }
-    return `http://127.0.0.1:${this.port}/mcp`;
+    const base = `http://127.0.0.1:${this.port}/mcp`;
+    const key = poolKey?.trim();
+    return key ? `${base}?pool=${encodeURIComponent(key)}` : base;
   }
 
-  getEnv(): Record<string, string> {
+  getEnv(poolKey?: string): Record<string, string> {
     return {
-      OPENCODE_AGY_MCP_URL: this.getUrl(),
+      OPENCODE_AGY_MCP_URL: this.getUrl(poolKey),
       OPENCODE_AGY_MCP_TOKEN: this.token,
     };
   }
 
-  getMcpServerConfig(): AcpMcpServerConfig {
+  getMcpServerConfig(poolKey?: string): AcpMcpServerConfig {
     return {
       type: "http",
       name: this.serverName,
-      url: this.getUrl(),
+      url: this.getUrl(poolKey),
       headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
     };
   }
@@ -385,12 +416,13 @@ export class McpToolServer {
       }
 
       case "tools/list": {
+        const poolKey = extractPoolParam(req.url);
         const meta = extractMeta(params);
         const conversationId =
           typeof meta?.["antigravity.google/conversation_id"] === "string"
             ? meta["antigravity.google/conversation_id"]
             : undefined;
-        const tools = this.getTools(conversationId).map((tool) => ({
+        const tools = this.getTools(poolKey ?? conversationId).map((tool) => ({
           name: tool.name,
           description: tool.description ?? "",
           inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
@@ -544,6 +576,16 @@ function formatMcpToolResult(result: PendingToolResult): {
     content: [{ type: "text", text: JSON.stringify(output ?? null) }],
     isError: Boolean(isError),
   };
+}
+
+function extractPoolParam(reqUrl: string | undefined): string | undefined {
+  if (!reqUrl) return undefined;
+  try {
+    const pool = new URL(reqUrl, "http://127.0.0.1").searchParams.get("pool")?.trim();
+    return pool || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractMeta(

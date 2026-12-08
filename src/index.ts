@@ -28,6 +28,7 @@ import {
   DEFAULT_EAGER_MCP_TOOLS,
   McpToolServer,
   MCP_SERVER_NAME,
+  computeToolSetKey,
   createPendingToolStore,
   installMcpConfig,
   parseMcpToolName,
@@ -192,6 +193,8 @@ interface SessionRuntimeState {
   sessionId: string;
   agent?: string;
   launchKey?: string;
+  toolSetKey?: string;
+  activePoolKey?: string;
   instructions: Record<string, string>;
   instructionHashes: Record<string, string>;
   pendingReminder?: string;
@@ -304,6 +307,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     // Preload cached OpenCode tool definitions so tools/list is never empty
     // if agy acp connects before the first session context hook fires.
     const toolsCachePath = join(config.geminiHome, "opencode-tools-cache.json");
+    const cachedToolsByName = new Map<string, McpToolDefinition>();
     let lastToolsCacheJson: string | undefined;
     if (existsSync(toolsCachePath)) {
       try {
@@ -311,10 +315,13 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
         const cached = JSON.parse(raw) as McpToolDefinition[];
         if (Array.isArray(cached) && cached.length > 0) {
           lastToolsCacheJson = raw;
-          mcpServer.setTools("__cached__", cached);
           for (const t of cached) {
-            if (t && typeof t.name === "string" && t.name.trim()) knownEagerTools.add(t.name);
+            if (t && typeof t.name === "string" && t.name.trim()) {
+              cachedToolsByName.set(t.name, t);
+              knownEagerTools.add(t.name);
+            }
           }
+          mcpServer.setTools("__cached__", cached);
         }
       } catch {
         // ignore corrupt cache
@@ -330,6 +337,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
     const agyToOpencodeSession = new Map<string, string>();
     const bridgedReadResults = new Map<string, string>();
     let lastActiveAgent: string | undefined;
+    let lastActivePoolKey: string | undefined;
 
     const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void => {
       map.delete(key);
@@ -759,10 +767,13 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             inputSchema: def.input as Record<string, unknown>,
             annotations: { readOnlyHint: false },
           }));
-          if (toolDefs.length > 0) {
-            mcpServer.setTools(sessionId, toolDefs);
+          const toolSetKey = toolDefs.length > 0 ? computeToolSetKey(toolDefs) : undefined;
+          if (toolDefs.length > 0 && toolSetKey) {
+            mcpServer.setTools(toolSetKey, toolDefs);
+            lastActivePoolKey = toolSetKey;
             let addedEager = false;
             for (const t of toolDefs) {
+              cachedToolsByName.set(t.name, t);
               if (!knownEagerTools.has(t.name)) {
                 knownEagerTools.add(t.name);
                 addedEager = true;
@@ -771,7 +782,11 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             if (addedEager) {
               installMcpConfig(config.geminiHome, { eagerTools: Array.from(knownEagerTools) });
             }
-            const cacheJson = JSON.stringify(toolDefs);
+            // Persist the union across sessions so a read-only session never drops edit/write from the preload cache.
+            const mergedCache = Array.from(cachedToolsByName.values()).sort((a, b) =>
+              a.name.localeCompare(b.name),
+            );
+            const cacheJson = JSON.stringify(mergedCache);
             if (cacheJson !== lastToolsCacheJson) {
               try {
                 const cacheTmp = `${toolsCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
@@ -825,6 +840,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 sessionId,
                 agent,
                 launchKey,
+                toolSetKey,
                 instructions: nextInstructions,
                 instructionHashes: nextHashes,
                 pendingReminder: reminder ?? undefined,
@@ -835,6 +851,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             const reminder = diffTurnRemindersFromHashes(existing.instructionHashes, trackedEntries);
             existing.agent = agent;
             existing.launchKey = launchKey;
+            if (toolSetKey) existing.toolSetKey = toolSetKey;
             existing.instructions = nextInstructions;
             existing.instructionHashes = nextHashes;
             setBounded(sessionStates, sessionId, existing, 200);
@@ -887,11 +904,9 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             providerOpts?.sessionId ?? agyToOpencodeSession.get(resumedAgySessionId);
           const cwd = String(ctx.location.directory);
           const prevSync = ocSessionId ? syncStore.get(ocSessionId) : undefined;
-          const agent =
-            providerOpts?.agent ??
-            (ocSessionId ? sessionStates.get(ocSessionId)?.agent : undefined) ??
-            prevSync?.agent;
-          processManager.touch(cwd, agent);
+          const state = ocSessionId ? sessionStates.get(ocSessionId) : undefined;
+          const agent = providerOpts?.agent ?? state?.agent ?? prevSync?.agent;
+          processManager.touch(cwd, agent, state?.activePoolKey ?? state?.toolSetKey);
           if (trailingMessages && trailingMessages.length > 0) {
             hookServer.enqueueReminder(resumedAgySessionId, trailingMessages.join("\n\n"));
           }
@@ -922,8 +937,14 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           if (!explicitSessionId) {
             const agent = providerOpts?.agent ?? lastActiveAgent;
             const effort = providerOpts?.effort;
-            const conn = await processManager.acquire({ cwd, agent });
-            processManager.markActive(cwd, agent, true, conn);
+            const poolKey = lastActivePoolKey;
+            const conn = await processManager.acquire({
+              cwd,
+              agent,
+              poolKey,
+              extraEnv: poolKey ? mcpServer.getEnv(poolKey) : undefined,
+            });
+            processManager.markActive(cwd, agent, true, conn, poolKey);
             try {
               const created = await conn.sessionNew({ cwd, mcpServers: [] });
               const agySessionId = created.sessionId;
@@ -935,10 +956,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 transport: conn,
                 sessionId: agySessionId,
                 continueSession: false,
-                onTurnEnd: () => processManager.markActive(cwd, agent, false, conn),
+                onTurnEnd: () => processManager.markActive(cwd, agent, false, conn, poolKey),
               };
             } catch (err) {
-              processManager.markActive(cwd, agent, false, conn);
+              processManager.markActive(cwd, agent, false, conn, poolKey);
               throw err;
             }
           }
@@ -950,13 +971,21 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
           const agent =
             providerOpts?.agent ?? (isCompaction ? prevSync?.agent : undefined) ?? state?.agent;
           const effort = providerOpts?.effort;
+          const poolKey = isCompaction
+            ? (state?.activePoolKey ?? state?.toolSetKey)
+            : state?.toolSetKey;
 
           const conn = await processManager.acquire({
             cwd,
             agent,
+            poolKey,
             launchKey: isCompaction ? undefined : state?.launchKey,
+            extraEnv: poolKey ? mcpServer.getEnv(poolKey) : undefined,
           });
-          processManager.markActive(cwd, agent, true, conn);
+          if (state && !isCompaction) {
+            state.activePoolKey = poolKey;
+          }
+          processManager.markActive(cwd, agent, true, conn, poolKey);
           try {
             const loadedAgySessions = getLoadedSessions(conn);
             const appliedModelConfig = getAppliedConfigs(conn);
@@ -1217,7 +1246,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
                 continueSession,
                 reminder,
                 onTurnEnd: () => {
-                  processManager.markActive(cwd, agent, false, conn);
+                  processManager.markActive(cwd, agent, false, conn, poolKey);
                   hookServer.clearReminders(agySessionId);
                   agyToOpencodeSession.delete(agySessionId);
                   loadedAgySessions.delete(agySessionId);
@@ -1259,10 +1288,10 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
               skipSystemMessages,
               skipHistory,
               reminder,
-              onTurnEnd: () => processManager.markActive(cwd, agent, false, conn),
+              onTurnEnd: () => processManager.markActive(cwd, agent, false, conn, poolKey),
             };
           } catch (err) {
-            processManager.markActive(cwd, agent, false, conn);
+            processManager.markActive(cwd, agent, false, conn, poolKey);
             throw err;
           }
         },

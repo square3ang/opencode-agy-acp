@@ -29,6 +29,8 @@ export interface AcpProcessManagerOptions {
 export interface AcquireConnectionOptions {
   cwd: string;
   agent?: string;
+  /** Pool discriminator (e.g. tool-set hash) so sessions with different tools run isolated processes. */
+  poolKey?: string;
   /** Changing launchKey (e.g. agent.md prompt hash) retires the pooled process and spawns a fresh one. */
   launchKey?: string;
   extraEnv?: Record<string, string>;
@@ -69,15 +71,15 @@ export class AcpProcessManager {
     return this.pool.size;
   }
 
-  private makeKey(cwd: string, agent?: string): string {
-    return `${cwd}\0${agent ?? ""}`;
+  private makeKey(cwd: string, agent?: string, poolKey?: string): string {
+    return `${cwd}\0${agent ?? ""}\0${poolKey ?? ""}`;
   }
 
   async acquire(req: AcquireConnectionOptions): Promise<AcpConnection> {
     if (this.disposed) {
       throw new Error("AcpProcessManager has been disposed");
     }
-    const key = this.makeKey(req.cwd, req.agent);
+    const key = this.makeKey(req.cwd, req.agent, req.poolKey);
     const existing = this.pool.get(key);
     if (existing && existing.connection.isAlive()) {
       if (req.launchKey === undefined || existing.launchKey === req.launchKey) {
@@ -156,8 +158,8 @@ export class AcpProcessManager {
     }
   }
 
-  touch(cwd: string, agent?: string): void {
-    const key = this.makeKey(cwd, agent);
+  touch(cwd: string, agent?: string, poolKey?: string): void {
+    const key = this.makeKey(cwd, agent, poolKey);
     const now = Date.now();
     const entry = this.pool.get(key);
     if (entry) {
@@ -170,7 +172,13 @@ export class AcpProcessManager {
     }
   }
 
-  markActive(cwd: string, agent: string | undefined, active: boolean, connection?: AcpConnection): void {
+  markActive(
+    cwd: string,
+    agent: string | undefined,
+    active: boolean,
+    connection?: AcpConnection,
+    poolKey?: string,
+  ): void {
     if (connection) {
       for (const retired of this.retired) {
         if (retired.connection !== connection) continue;
@@ -183,7 +191,7 @@ export class AcpProcessManager {
         return;
       }
     }
-    const entry = this.pool.get(this.makeKey(cwd, agent));
+    const entry = this.pool.get(this.makeKey(cwd, agent, poolKey));
     if (!entry || (connection && entry.connection !== connection)) return;
     entry.inUse = Math.max(0, entry.inUse + (active ? 1 : -1));
     entry.lastUsedAt = Date.now();

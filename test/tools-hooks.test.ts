@@ -7,6 +7,7 @@ import {
   DefaultPendingToolStore,
   MCP_TOOL_PREFIX,
   McpToolServer,
+  computeToolSetKey,
   createPendingToolStore,
   hashArgs,
   installMcpConfig,
@@ -619,6 +620,77 @@ describe("McpToolServer", () => {
       });
       expect(pingRes.status).toBe(200);
       expect(((await pingRes.json()) as { result?: unknown }).result).toEqual({});
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("isolates tools/list per tool-set pool across direct HTTP and mcp-proxy.mjs", async () => {
+    const workerTools = [
+      { name: "read", description: "Read" },
+      { name: "edit", description: "Edit" },
+      { name: "write", description: "Write" },
+    ];
+    const coordTools = [{ name: "read", description: "Read" }];
+
+    const workerKey = computeToolSetKey(workerTools);
+    const workerKeyReordered = computeToolSetKey([...workerTools].reverse());
+    const coordKey = computeToolSetKey(coordTools);
+    expect(workerKey).toBe(workerKeyReordered);
+    expect(workerKey).not.toBe(coordKey);
+    expect(computeToolSetKey([])).toBe("");
+
+    const pending = createPendingToolStore();
+    const server = new McpToolServer({ pending });
+    await server.start();
+    try {
+      server.setTools(workerKey, workerTools);
+      // Subsequent read-only coordinator registration must NOT clobber worker pool's edit/write tools.
+      server.setTools(coordKey, coordTools);
+
+      const workerCfg = server.getMcpServerConfig(workerKey);
+      const coordCfg = server.getMcpServerConfig(coordKey);
+      expect(workerCfg.url).toContain(`?pool=${workerKey}`);
+      expect(coordCfg.url).toContain(`?pool=${coordKey}`);
+      const authHeader = workerCfg.headers?.[0]?.value ?? "";
+
+      const listFor = async (url: string) => {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: authHeader },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+        return body.result.tools.map((t) => t.name);
+      };
+
+      expect(await listFor(workerCfg.url)).toEqual(["read", "edit", "write"]);
+      expect(await listFor(coordCfg.url)).toEqual(["read"]);
+
+      // Verify mcp-proxy.mjs forwards ?pool= from OPENCODE_AGY_MCP_URL intact.
+      const child = spawn(process.execPath, [resolveMcpProxyPath()], {
+        env: { ...process.env, ...server.getEnv(workerKey) },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const proxyRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        let buf = "";
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          buf += chunk;
+          const idx = buf.indexOf("\n");
+          if (idx !== -1) {
+            resolve(JSON.parse(buf.slice(0, idx)) as Record<string, unknown>);
+          }
+        });
+        child.on("error", reject);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} })}\n`);
+      });
+      child.stdin.end();
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+
+      const proxyTools = (proxyRes.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+      expect(proxyTools).toEqual(["read", "edit", "write"]);
     } finally {
       await server.stop();
     }

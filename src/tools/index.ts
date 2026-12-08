@@ -12,6 +12,7 @@ export {
   MCP_SERVER_NAME,
   MCP_TOOL_PREFIX,
   McpToolServer,
+  computeToolSetKey,
   installMcpConfig,
   parseMcpToolName,
   parseStepIdxFromProgressToken,

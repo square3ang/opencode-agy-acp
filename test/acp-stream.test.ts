@@ -812,6 +812,71 @@ describe("AgyLanguageModel + AcpConnection replay recordings", () => {
     await manager.disposeAll();
   });
 
+  test("AcpProcessManager isolates same-agent processes by poolKey without retiring peers", async () => {
+    const spawnedUrls: Array<string | undefined> = [];
+    const spawnProcess: AcpSpawnFn = (_cmd, _args, opts) => {
+      spawnedUrls.push(opts.env?.OPENCODE_AGY_MCP_URL);
+      return new FakeAcpChild((req, send) => {
+        if (req.method === "initialize") {
+          send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+        }
+      });
+    };
+
+    const manager = new AcpProcessManager({
+      config: {
+        geminiHome: "/tmp/gemini-home",
+        agyBinary: "agy",
+        autoCompactOverride: "95%",
+        idleTimeoutMs: 1000,
+        debug: false,
+        includeDefaultCustomizations: false,
+      },
+      spawnProcess,
+      reapIntervalMs: 60_000,
+    });
+
+    const coord = await manager.acquire({
+      cwd: "/tmp/ws",
+      agent: "build",
+      poolKey: "coord-no-edit",
+      extraEnv: { OPENCODE_AGY_MCP_URL: "http://127.0.0.1:9999/mcp?pool=coord-no-edit" },
+    });
+    const worker1 = await manager.acquire({
+      cwd: "/tmp/ws",
+      agent: "build",
+      poolKey: "worker-with-edit",
+      extraEnv: { OPENCODE_AGY_MCP_URL: "http://127.0.0.1:9999/mcp?pool=worker-with-edit" },
+    });
+    const worker2 = await manager.acquire({
+      cwd: "/tmp/ws",
+      agent: "build",
+      poolKey: "worker-with-edit",
+      extraEnv: { OPENCODE_AGY_MCP_URL: "http://127.0.0.1:9999/mcp?pool=worker-with-edit" },
+    });
+
+    expect(worker1).toBe(worker2);
+    expect(worker1).not.toBe(coord);
+    expect(coord.isAlive()).toBe(true);
+    expect(worker1.isAlive()).toBe(true);
+    expect(manager.size).toBe(2);
+    expect(spawnedUrls).toEqual([
+      "http://127.0.0.1:9999/mcp?pool=coord-no-edit",
+      "http://127.0.0.1:9999/mcp?pool=worker-with-edit",
+    ]);
+
+    // Marking worker pool active protects only worker1 during reapIdle; idle coord is reaped.
+    manager.markActive("/tmp/ws", "build", true, worker1, "worker-with-edit");
+    const reaped = await manager.reapIdle(Date.now() + 5000);
+    expect(reaped).toBe(1);
+    expect(coord.isAlive()).toBe(false);
+    expect(worker1.isAlive()).toBe(true);
+    expect(manager.size).toBe(1);
+
+    manager.markActive("/tmp/ws", "build", false, worker1, "worker-with-edit");
+    await manager.disposeAll();
+  });
+
   test("captures usage_update for tool-call finishes and finalizeTurn fallback without clobbering with 0", async () => {
     const pending = createFakePendingStore();
     let emitUpdate!: (params: { sessionId: string; update: Record<string, unknown> }) => void;
