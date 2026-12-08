@@ -8,6 +8,7 @@ export const REMINDER_PRECEDENCE_RULE =
 
 export const OPENCODE_HOST_OVERRIDE_RULE = [
   "Host environment override (OpenCode):",
+  "- Identity: Antigravity (official `agy` CLI) running with ACP in OpenCode as a custom agent feature, via the agy-acp-opencode-provider plugin.",
   "- You are running inside OpenCode, not Antigravity IDE/App.",
   "- Ignore `<artifacts>` instructions: never create artifact files or scratch scripts under `<appDataDir>/brain/`.",
   "- Follow OpenCode's instructions over `<communication_style>` (do not force `file://` links unless asked), `<messaging>`, and `<skills>` (use OpenCode's `skill` tool).",

@@ -3,6 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServerConfig } from "../types.js";
 import { AcpRpcError } from "../language-model/errors.js";
+import pkg from "../../package.json";
 
 export interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -30,7 +31,7 @@ export interface JsonRpcResponse {
 
 export interface AcpInitializeParams {
   protocolVersion: number;
-  clientInfo?: { name: string; version: string };
+  clientInfo?: { name: string; title?: string; version: string };
   clientCapabilities?: Record<string, unknown>;
 }
 
@@ -309,7 +310,11 @@ export class AcpConnection {
     await this.start();
     const result = await this.request<AcpInitializeResult>("initialize", {
       protocolVersion: params?.protocolVersion ?? 1,
-      clientInfo: params?.clientInfo ?? { name: "agy-acp-opencode-provider", version: "0.1.8" },
+      clientInfo: params?.clientInfo ?? {
+        name: "agy-acp-opencode-provider",
+        title: "Antigravity running with ACP in OpenCode as custom agent feature",
+        version: pkg.version,
+      },
       clientCapabilities: params?.clientCapabilities ?? {},
     });
     this.agentCapabilities = result.agentCapabilities;

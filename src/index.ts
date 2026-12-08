@@ -810,7 +810,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
             if (writtenAgentPrompts.get(agent) !== promptBody) {
               const agentSpec: AgentPromptSpec = {
                 name: agent,
-                description: `OpenCode agent ${agent}`,
+                description: `OpenCode "${agent}" agent (Antigravity running with ACP in OpenCode as custom agent feature)`,
                 prompt: promptBody,
                 tools: ["read_file"],
               };
