@@ -15,6 +15,16 @@ export const OPENCODE_HOST_OVERRIDE_RULE = [
   "- Use the `opencode-tools` MCP tools (`edit`, `write`, `shell`, `grep`, `glob`, `subagent`, `execute`, etc.) for edits, writes, searches, shell commands, and subagents.",
 ].join("\n");
 
+export const AGENT_IDENTITY_SENTENCE =
+  "You are a custom agent running in Antigravity with ACP, used from OpenCode through the agy-acp-opencode-provider plugin.";
+
+// Matches OpenCode's opening identity sentence, e.g. "You are an AI agent running in OpenCode, a coding agent harness."
+const OPENCODE_IDENTITY_RE = /^You are\b[^\n.]*\bOpenCode\b[^\n.]*\./im;
+
+export function rewriteHostIdentity(prompt: string): string {
+  return prompt.replace(OPENCODE_IDENTITY_RE, AGENT_IDENTITY_SENTENCE);
+}
+
 const ENV_BLOCK_RE = /<env>[\s\S]*?<\/env>/gi;
 const STRIPPED_LINE_RE =
   /^\s*(?:(?:[-*]\s*)?(?:today'?s date|current date|date|platform|os|operating system|working directory|cwd|shell|is directory a git repo)\s*:|here is some useful information about the environment you are running in\s*:)/i;
@@ -58,7 +68,7 @@ export function writeAgentFile(geminiHome: string, spec: AgentPromptSpec): strin
   }
   frontmatter.push("---");
 
-  const body = spec.prompt.trim();
+  const body = rewriteHostIdentity(spec.prompt.trim());
   const parts = [body];
   if (!body.includes(OPENCODE_HOST_OVERRIDE_RULE)) {
     parts.push(OPENCODE_HOST_OVERRIDE_RULE);

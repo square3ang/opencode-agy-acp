@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGENT_IDENTITY_SENTENCE,
   REMINDER_PRECEDENCE_RULE,
+  rewriteHostIdentity,
   buildInitialContext,
   diffTurnReminders,
   diffTurnRemindersFromHashes,
@@ -54,6 +56,22 @@ describe("ensureIsolatedGeminiHome & writeAgentFile", () => {
     expect(content).toContain('tools: ["view_file", "run_command"]');
     expect(content).toContain("You are a concise coding agent.");
     expect(content).toContain(REMINDER_PRECEDENCE_RULE);
+  });
+
+  test("rewrites OpenCode's opening identity sentence to the Antigravity custom agent identity", () => {
+    const geminiHome = join(makeTempDir(), "gemini-home");
+    const filePath = writeAgentFile(geminiHome, {
+      name: "build",
+      description: "d",
+      prompt:
+        "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals.\n\nUse OpenCode tools.",
+    });
+
+    const content = readFileSync(filePath, "utf8");
+    expect(content).toContain(`${AGENT_IDENTITY_SENTENCE} Help the user accomplish their goals.`);
+    expect(content).not.toContain("You are an AI agent running in OpenCode");
+    expect(content).toContain("Use OpenCode tools.");
+    expect(rewriteHostIdentity("You are a concise coding agent.")).toBe("You are a concise coding agent.");
   });
 
   test("omits tools field when not specified and does not duplicate precedence rule", () => {

@@ -37,6 +37,7 @@ import {
 import { HookServer, installHooksPlugin } from "./hooks/index.js";
 import { classifySync, createSyncStore } from "./sync/index.js";
 import {
+  AGENT_IDENTITY_SENTENCE,
   buildInitialContext,
   diffTurnRemindersFromHashes,
   ensureIsolatedGeminiHome,
@@ -805,7 +806,7 @@ const agyAcpPlugin: Plugin.Plugin = Plugin.define({
 
           let launchKey: string | undefined;
           if (agent) {
-            const promptBody = agentPrompt || `You are acting as the OpenCode "${agent}" agent.`;
+            const promptBody = agentPrompt || `${AGENT_IDENTITY_SENTENCE} Act as the "${agent}" agent.`;
             launchKey = hashInstructionText(promptBody);
             if (writtenAgentPrompts.get(agent) !== promptBody) {
               const agentSpec: AgentPromptSpec = {
