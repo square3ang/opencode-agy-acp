@@ -8,7 +8,7 @@ export const REMINDER_PRECEDENCE_RULE =
 
 export const OPENCODE_HOST_OVERRIDE_RULE = [
   "Host environment override (OpenCode):",
-  "- Identity: Antigravity (official `agy` CLI) running with ACP in OpenCode as a custom agent feature, via the agy-acp-opencode-provider plugin.",
+  "- Identity: Antigravity (official `agy` CLI) running with ACP in OpenCode with custom agent feature, via the agy-acp-opencode-provider plugin.",
   "- Ignore `<artifacts>` instructions: never create artifact files or scratch scripts under `<appDataDir>/brain/`.",
   "- Follow OpenCode's instructions over `<communication_style>` (do not force `file://` links unless asked), `<messaging>`, and `<skills>` (use OpenCode's `skill` tool).",
   "- Prefer `read_file` for reading existing files (code/text are bridged through OpenCode `read` automatically without MCP's ~10KB output truncation; binary media, Office docs `.docx`/`.xlsx`/`.pptx`, and spilled `.system_generated/steps/.../output.txt` files run natively). Use OpenCode `read` for directories or `skill://` URIs.",

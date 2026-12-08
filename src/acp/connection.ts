@@ -312,7 +312,7 @@ export class AcpConnection {
       protocolVersion: params?.protocolVersion ?? 1,
       clientInfo: params?.clientInfo ?? {
         name: "agy-acp-opencode-provider",
-        title: "Antigravity running with ACP in OpenCode as custom agent feature",
+        title: "Antigravity running with ACP in OpenCode with custom agent feature",
         version: pkg.version,
       },
       clientCapabilities: params?.clientCapabilities ?? {},
